@@ -4,7 +4,8 @@ from pathlib import Path
 from datetime import datetime
 
 HOME_DIR = Path.home()
-ECHO_DIR = HOME_DIR / "Echo"
+# ECHO_DATA_DIR lets the tests use a throwaway folder instead of your real data.
+ECHO_DIR = Path(os.environ.get("ECHO_DATA_DIR") or HOME_DIR / "Echo")
 DB_PATH = ECHO_DIR / "echo_local.db"
 
 def get_db_connection():
@@ -35,7 +36,7 @@ def get_current_schema_version(conn):
     except sqlite3.OperationalError:
         return 0
 
-LATEST_VERSION = 3
+LATEST_VERSION = 4
 
 def run_migrations():
     conn = get_db_connection()
@@ -416,6 +417,32 @@ def run_migrations():
             conn.rollback()
             raise
     
+    # Migration 4: the library holds its text and its progress
+    if current_version < 4:
+        print("🔄 Running migration 4: Library text and status...")
+        cursor = conn.cursor()
+        try:
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
+            for column in (
+                "kind TEXT NOT NULL DEFAULT 'txt'",
+                "size_bytes INTEGER NOT NULL DEFAULT 0",
+                "sha256 TEXT",
+                "status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','extracting','waiting_model','embedding','ready','failed'))",
+                "error_code TEXT",
+                "n_words INTEGER NOT NULL DEFAULT 0",
+            ):
+                cursor.execute(f"ALTER TABLE library_book ADD COLUMN {column}")
+            cursor.execute("ALTER TABLE library_chunk ADD COLUMN text TEXT NOT NULL DEFAULT ''")
+            cursor.execute("CREATE UNIQUE INDEX idx_library_book_file ON library_book(user_id, sha256)")
+            cursor.execute("INSERT INTO schema_version (version) VALUES (4)")
+            conn.commit()
+            print("✅ Migration 4 completed successfully")
+        except Exception as e:
+            print(f"❌ Migration 4 failed: {e}")
+            conn.rollback()
+            raise
+
     print(f"✅ Database is at schema version: {get_current_schema_version(conn)}")
     conn.close()
 

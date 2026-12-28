@@ -13,9 +13,9 @@ All error responses return a JSON object with "detail" and "code":
 }
 
 Standard Codes:
-- 400 Bad Request: validation_error, invalid_move, parent_not_folder, unsupported_file_type.
+- 400 Bad Request: validation_error, invalid_move, parent_not_folder, unsupported_file_type, nothing_selected, invalid_export, export_too_new.
 - 404 Not Found: not_found.
-- 409 Conflict: duplicate_name, stale_write, snapshot_limit.
+- 409 Conflict: duplicate_name, stale_write, snapshot_limit, duplicate_book, model_missing.
 - 413 Payload Too Large: payload_too_large.
 - 422 Unprocessable Entity: invalid_body, invalid_cloud_user_id.
 - 500 Internal Server Error: internal_error.
@@ -24,7 +24,7 @@ Standard Codes:
 
 ## 1. Health & System
 GET /health
-- Response (200): {"status": "ok", "version": "0.1.0", "schema_version": 3, "data_dir": "/home/user/Echo"}
+- Response (200): {"status": "ok", "version": "0.2.0", "schema_version": 4, "data_dir": "/home/user/Echo"}
 
 ---
 
@@ -174,3 +174,75 @@ PUT /nodes/{node_id}/snapshots/{snapshot_id}
 
 DELETE /nodes/{node_id}/snapshots/{snapshot_id}
 - Response (200): {"message": "Snapshot deleted"}
+
+---
+
+## 7. Library
+Book object: {"book_id": 1, "title": "string", "author": "string|null", "kind": "txt|md|docx|pdf|epub", "size_bytes": 1, "n_words": 1, "status": "string", "error_code": "string|null", "passage_count": 10, "passages_done": 4, "added_at": "ISO8601Z"}
+
+status:
+- queued, extracting: the text is being read.
+- waiting_model: readable, but not searchable until the search model is installed. Continues by itself after the download.
+- embedding: progress is passages_done / passage_count.
+- ready: searchable.
+- failed: error_code is no_text (scanned PDF or empty file), file_locked (password), unsupported_file_type, payload_too_large or internal_error.
+
+Books are prepared one at a time in the background. Unfinished work continues when the helper starts again.
+
+GET /library?user_id=1
+- Response (200): {"books": [Book, ...]}, newest first.
+
+POST /library
+- Request: multipart/form-data with user_id, file (max 200MB), title (optional), author (optional). The title defaults to the EPUB title or the file name.
+- Response (200): Book. Poll GET /library until its status is ready, waiting_model or failed.
+- Response (409): {"code": "duplicate_book", "book_id": 1}
+
+GET /library/{book_id}
+PUT /library/{book_id}
+- Request: {"title": "string (optional)", "author": "string|null (optional)"}
+DELETE /library/{book_id}
+- Removes the book, its passages, its vectors and its file.
+POST /library/{book_id}/retry
+- Tries a failed book again.
+
+GET /library/{book_id}/passages?offset=0&limit=50
+- Response (200): {"total": 10, "passages": [{"passage_id": 1, "chapter": "string|null", "position": 0, "text": "string"}]} (limit up to 200)
+
+GET /library/{book_id}/file
+- Response (200): the original file.
+
+POST /library/search
+- Request: {"user_id": 1, "text": "string (1-5000)", "limit": 8, "book_ids": [1, 2] (optional)}
+- Response (200): {"results": [{"passage_id": 1, "book_id": 1, "title": "string", "author": "string|null", "chapter": "string|null", "position": 0, "text": "string", "similarity": 0.86}]}
+- Response (409): code model_missing.
+- Note: this model gives even unrelated texts a fairly high similarity. Use it for ordering, and don't show it as a percentage.
+
+## 8. Search model
+GET /models/embedding
+- Response (200): {"id": "multilingual-e5-small", "state": "missing|downloading|ready|failed", "downloaded_bytes": 0, "total_bytes": 487000000, "error": "string|null", "dim": 384}
+POST /models/embedding/download
+- Starts or continues the download and returns the same object. The file is checked against its published checksum.
+
+## 9. Partial export and import
+An export is one .echo file. Importing has two steps: look inside, then apply only what was chosen.
+
+POST /export/library
+- Request: {"user_id": 1, "book_ids": [1, 2] (optional, null means all)}
+- Response (200): the .echo file. It includes the vectors, so the other computer has nothing to compute.
+
+POST /export/project/{project_id}
+- Request: {"node_ids": [1, 2] (optional, null means all), "include_snapshots": true}
+- Choosing a folder includes everything inside it. The folders around a chosen file are always included.
+
+POST /import?user_id=1
+- Request: multipart/form-data with file (max 1GB). Nothing is imported yet.
+- Response (200), library: {"import_id": "string", "kind": "library", "exported_at": "ISO8601Z", "books": [{"key": 1, "title": "string", "author": "string|null", "kind": "pdf", "size_bytes": 1, "passage_count": 10, "ready_for_search": true, "already_in_library": false}]}
+- Response (200), project: {"import_id": "string", "kind": "project", "exported_at": "ISO8601Z", "project": {"title": "string", "quote": "string|null"}, "nodes": [{"key": 1, "parent": "int|null", "kind": "md", "name": "string", "snapshot_count": 0}]}
+
+POST /import/{import_id}/apply
+- Request: {"user_id": 1, "keys": [1, 2] (optional, null means all), "target_project_id": "int|null", "include_snapshots": true}
+- Response (200), library: {"kind": "library", "book_ids": [5], "added": 1, "skipped": 1}. Books already in the library are skipped.
+- Response (200), project: {"kind": "project", "project_id": 3, "added": 5}. Without target_project_id a new project is made. In an existing project, a name that is taken becomes "name (2)"; nothing is overwritten.
+
+DELETE /import/{import_id}
+- Forgets an import that was not applied. Leftovers are cleared after a day.

@@ -1,0 +1,353 @@
+"""Library endpoints and the background worker that prepares books for search."""
+import hashlib
+import logging
+import os
+import queue
+import sqlite3
+import threading
+import uuid
+from pathlib import Path
+from typing import List, Optional
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+import embedding
+import extract
+import vectors
+from database import ECHO_DIR, get_db_connection
+
+logger = logging.getLogger("echo_helper")
+router = APIRouter()
+
+BOOKS_DIR = ECHO_DIR / "library"
+MAX_BOOK_BYTES = 200 * 1024 * 1024
+MEDIA_TYPES = {
+    "pdf": "application/pdf", "txt": "text/plain; charset=utf-8", "md": "text/plain; charset=utf-8",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "epub": "application/epub+zip"
+}
+
+BOOK_SQL = """SELECT b.lib_book_id AS book_id, b.title, b.author, b.kind, b.size_bytes, b.n_words, b.status, b.error_code, b.added_at,
+    (SELECT COUNT(*) FROM library_chunk c WHERE c.lib_book_id = b.lib_book_id) AS passage_count,
+    (SELECT COUNT(*) FROM library_chunk c WHERE c.lib_book_id = b.lib_book_id AND c.vector_ref IS NOT NULL) AS passages_done
+    FROM library_book b"""
+
+
+def fail(status, code, detail, **extra):
+    raise HTTPException(status_code=status, detail={"detail": detail, "code": code, **extra})
+
+
+def save_upload(upload, target, limit):
+    """Streams to disk and returns (size, sha256); never leaves a partial file."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    size, sha = 0, hashlib.sha256()
+    try:
+        with open(target, "wb") as f:
+            while block := upload.file.read(1024 * 1024):
+                size += len(block)
+                if size > limit:
+                    fail(413, "payload_too_large", f"File exceeds {limit // (1024 * 1024)}MB limit")
+                sha.update(block)
+                f.write(block)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return size, sha.hexdigest()
+
+
+# ---------- background worker: one book at a time ----------
+
+_queue = queue.Queue()
+_worker = None
+
+
+def enqueue(book_id):
+    _queue.put(book_id)
+
+
+def _set_status(conn, book_id, status, error=None):
+    conn.execute("UPDATE library_book SET status = ?, error_code = ? WHERE lib_book_id = ?", (status, error, book_id))
+    conn.commit()
+
+
+def _prepare(book_id):
+    conn = get_db_connection()
+    try:
+        book = conn.execute("SELECT * FROM library_book WHERE lib_book_id = ?", (book_id,)).fetchone()
+        if not book or book["status"] == "ready":
+            return
+        if not conn.execute("SELECT 1 FROM library_chunk WHERE lib_book_id = ? LIMIT 1", (book_id,)).fetchone():
+            _set_status(conn, book_id, "extracting")
+            passages = extract.make_passages(extract.read_book(book["file_path"], book["kind"]))
+            conn.executemany(
+                "INSERT INTO library_chunk (lib_book_id, chapter, position, n_words, text) VALUES (?, ?, ?, ?, ?)",
+                [(book_id, chapter, i, len(text.split()), text) for i, (chapter, text) in enumerate(passages)]
+            )
+            conn.execute("UPDATE library_book SET n_words = ? WHERE lib_book_id = ?", (sum(len(t.split()) for _, t in passages), book_id))
+            conn.commit()
+
+        if not embedding.is_ready():
+            _set_status(conn, book_id, "waiting_model")
+            if not embedding.is_ready():
+                return  # model_ready() queues it again
+        _set_status(conn, book_id, "embedding")
+        while True:
+            rows = conn.execute(
+                "SELECT lib_chunk_id, text FROM library_chunk WHERE lib_book_id = ? AND vector_ref IS NOT ? ORDER BY position LIMIT ?",
+                (book_id, embedding.MODEL_ID, embedding.BATCH)
+            ).fetchall()
+            if not rows:
+                break
+            batch = embedding.embed([r["text"] for r in rows])
+            ids = [r["lib_chunk_id"] for r in rows]
+            with vectors.lock:  # so a book deleted meanwhile leaves no vectors behind
+                if not conn.execute("SELECT 1 FROM library_book WHERE lib_book_id = ?", (book_id,)).fetchone():
+                    return
+                vectors.add(book["user_id"], book_id, ids, batch)
+                conn.executemany("UPDATE library_chunk SET vector_ref = ? WHERE lib_chunk_id = ?", [(embedding.MODEL_ID, i) for i in ids])
+                conn.commit()
+        _set_status(conn, book_id, "ready")
+    except extract.ExtractError as e:
+        conn.rollback()
+        _set_status(conn, book_id, "failed", e.code)
+    except sqlite3.IntegrityError:
+        conn.rollback()  # deleted while it was being read
+    except Exception:
+        logger.exception("Preparing book %s failed", book_id)
+        conn.rollback()
+        _set_status(conn, book_id, "failed", "internal_error")
+    finally:
+        conn.close()
+
+
+def _run():
+    while True:
+        book_id = _queue.get()
+        try:
+            _prepare(book_id)
+        except Exception:
+            logger.exception("Library worker error on book %s", book_id)
+        finally:
+            _queue.task_done()
+
+
+def start():
+    """Picks up whatever was unfinished when the helper last closed."""
+    global _worker
+    if _worker is None:
+        _worker = threading.Thread(target=_run, daemon=True, name="library-worker")
+        _worker.start()
+    conn = get_db_connection()
+    try:
+        done = conn.execute("SELECT COUNT(*) FROM library_chunk WHERE vector_ref IS NOT NULL").fetchone()[0]
+        if done and vectors.count() < done:  # the chroma folder was deleted or restored from an old copy
+            conn.execute("UPDATE library_chunk SET vector_ref = NULL")
+            conn.execute("UPDATE library_book SET status = 'queued' WHERE status = 'ready'")
+            conn.commit()
+        for row in conn.execute("SELECT lib_book_id FROM library_book WHERE status NOT IN ('ready','failed') ORDER BY lib_book_id").fetchall():
+            enqueue(row["lib_book_id"])
+    finally:
+        conn.close()
+
+
+def model_ready():
+    conn = get_db_connection()
+    try:
+        for row in conn.execute("SELECT lib_book_id FROM library_book WHERE status = 'waiting_model' ORDER BY lib_book_id").fetchall():
+            enqueue(row["lib_book_id"])
+    finally:
+        conn.close()
+
+
+# ---------- books ----------
+
+def book_or_404(conn, book_id):
+    row = conn.execute(BOOK_SQL + " WHERE b.lib_book_id = ?", (book_id,)).fetchone()
+    if not row:
+        fail(404, "not_found", "Book not found")
+    return dict(row)
+
+
+@router.get("/library")
+def list_books(user_id: int):
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(BOOK_SQL + " WHERE b.user_id = ? ORDER BY b.added_at DESC, b.lib_book_id DESC", (user_id,)).fetchall()
+        return {"books": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@router.post("/library")
+def add_book(user_id: int = Form(...), file: UploadFile = File(...), title: Optional[str] = Form(None), author: Optional[str] = Form(None)):
+    name = Path((file.filename or "").replace("\\", "/")).name
+    kind = Path(name).suffix.lower().lstrip(".")
+    if kind not in extract.READERS:
+        fail(400, "unsupported_file_type", "Supported books: txt, md, docx, pdf, epub")
+
+    path = BOOKS_DIR / f"{uuid.uuid4()}.{kind}"
+    size, sha = save_upload(file, path, MAX_BOOK_BYTES)
+    conn = get_db_connection()
+    try:
+        if not extract.looks_like(path, kind):
+            fail(400, "unsupported_file_type", f"The file is not a valid {kind}")
+        existing = conn.execute("SELECT lib_book_id FROM library_book WHERE user_id = ? AND sha256 = ?", (user_id, sha)).fetchone()
+        if existing:
+            fail(409, "duplicate_book", "This file is already in the library", book_id=existing["lib_book_id"])
+        found_title, found_author = extract.epub_metadata(path) if kind == "epub" else (None, None)
+        title = ((title or "").strip() or found_title or Path(name).stem.strip() or "كتاب")[:200]
+        author = ((author or "").strip() or found_author or "")[:200] or None
+        cursor = conn.execute(
+            "INSERT INTO library_book (user_id, title, author, file_path, kind, size_bytes, sha256) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, title, author, str(path), kind, size, sha)
+        )
+        conn.commit()
+        book = book_or_404(conn, cursor.lastrowid)
+    except sqlite3.IntegrityError:
+        path.unlink(missing_ok=True)
+        fail(400, "validation_error", "Unknown user, or the same file was just added")
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    finally:
+        conn.close()
+    enqueue(book["book_id"])
+    return book
+
+
+class SearchBody(BaseModel):
+    user_id: int
+    text: str = Field(min_length=1, max_length=5000)
+    limit: int = Field(default=8, ge=1, le=50)
+    book_ids: Optional[List[int]] = None
+
+
+@router.post("/library/search")
+def search(body: SearchBody):
+    if not body.text.strip():
+        fail(422, "invalid_body", "Search text is empty")
+    if body.book_ids == []:
+        return {"results": []}
+    try:
+        vector = embedding.embed([body.text], query=True)
+    except embedding.ModelMissing:
+        fail(409, "model_missing", "The search model is not installed yet")
+    hits = vectors.search(body.user_id, vector, body.limit, body.book_ids)
+    conn = get_db_connection()
+    try:
+        results = []
+        for chunk_id, similarity in hits:
+            row = conn.execute(
+                """SELECT c.lib_chunk_id AS passage_id, b.lib_book_id AS book_id, b.title, b.author, c.chapter, c.position, c.text
+                   FROM library_chunk c JOIN library_book b ON b.lib_book_id = c.lib_book_id
+                   WHERE c.lib_chunk_id = ? AND b.user_id = ?""", (chunk_id, body.user_id)
+            ).fetchone()
+            if row:
+                results.append({**dict(row), "similarity": round(max(0.0, min(1.0, similarity)), 4)})
+        return {"results": results}
+    finally:
+        conn.close()
+
+
+@router.get("/library/{book_id}")
+def get_book(book_id: int):
+    conn = get_db_connection()
+    try:
+        return book_or_404(conn, book_id)
+    finally:
+        conn.close()
+
+
+class BookUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+    author: Optional[str] = Field(default=None, max_length=200)
+
+
+@router.put("/library/{book_id}")
+def update_book(book_id: int, body: BookUpdate):
+    conn = get_db_connection()
+    try:
+        book = book_or_404(conn, book_id)
+        title = body.title.strip() if body.title is not None else book["title"]
+        if not title:
+            fail(422, "invalid_body", "Title cannot be empty")
+        author = ((body.author or "").strip() or None) if "author" in body.model_fields_set else book["author"]
+        conn.execute("UPDATE library_book SET title = ?, author = ? WHERE lib_book_id = ?", (title, author, book_id))
+        conn.commit()
+        return book_or_404(conn, book_id)
+    finally:
+        conn.close()
+
+
+@router.delete("/library/{book_id}")
+def delete_book(book_id: int):
+    conn = get_db_connection()
+    try:
+        with vectors.lock:
+            row = conn.execute("SELECT file_path FROM library_book WHERE lib_book_id = ?", (book_id,)).fetchone()
+            if not row:
+                fail(404, "not_found", "Book not found")
+            has_vectors = conn.execute("SELECT 1 FROM library_chunk WHERE lib_book_id = ? AND vector_ref IS NOT NULL LIMIT 1", (book_id,)).fetchone()
+            conn.execute("DELETE FROM library_book WHERE lib_book_id = ?", (book_id,))
+            conn.commit()
+            if has_vectors:
+                vectors.remove_book(book_id)
+    finally:
+        conn.close()
+    try:
+        os.remove(row["file_path"])
+    except OSError:
+        logger.warning("Could not remove file %s", row["file_path"])
+    return {"message": "Book deleted"}
+
+
+@router.post("/library/{book_id}/retry")
+def retry_book(book_id: int):
+    conn = get_db_connection()
+    try:
+        if book_or_404(conn, book_id)["status"] == "failed":
+            _set_status(conn, book_id, "queued")
+            enqueue(book_id)
+        return book_or_404(conn, book_id)
+    finally:
+        conn.close()
+
+
+@router.get("/library/{book_id}/passages")
+def get_passages(book_id: int, offset: int = 0, limit: int = 50):
+    conn = get_db_connection()
+    try:
+        book = book_or_404(conn, book_id)
+        rows = conn.execute(
+            "SELECT lib_chunk_id AS passage_id, chapter, position, text FROM library_chunk WHERE lib_book_id = ? ORDER BY position LIMIT ? OFFSET ?",
+            (book_id, max(1, min(limit, 200)), max(0, offset))
+        ).fetchall()
+        return {"total": book["passage_count"], "passages": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@router.get("/library/{book_id}/file")
+def get_book_file(book_id: int):
+    conn = get_db_connection()
+    try:
+        row = conn.execute("SELECT kind, file_path FROM library_book WHERE lib_book_id = ?", (book_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row or not os.path.exists(row["file_path"]):
+        fail(404, "not_found", "Book file not found")
+    return FileResponse(row["file_path"], media_type=MEDIA_TYPES[row["kind"]])
+
+
+# ---------- search model ----------
+
+@router.get("/models/embedding")
+def model_status():
+    return embedding.status()
+
+
+@router.post("/models/embedding/download")
+def model_download():
+    embedding.start_download(model_ready)
+    return embedding.status()

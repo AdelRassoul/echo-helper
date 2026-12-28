@@ -19,6 +19,14 @@ With the helper running, in a second terminal:
 python test_local.py
 ```
 
-The tests use a separate test user, not your own projects.
+The tests use a separate test user, not your own projects. `python test_library.py` tests the library in a throwaway folder and doesn't need the helper running.
+
+## Search model
+
+Library search needs a model that is downloaded once (about 490 MB) and then works offline:
+
+```
+python try_search.py
+```
 
 The endpoints are described in `API.md`. When the database format changes, a dated backup (`echo_local.v2.….bak.db`) is saved in the `Echo` folder first.

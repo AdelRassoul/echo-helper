@@ -11,12 +11,21 @@ import uuid
 import difflib
 import logging
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 
+import library
+import transfer
 from database import get_db_connection, ECHO_DIR
 
-app = FastAPI(title="Echo Local Helper")
+@asynccontextmanager
+async def lifespan(app):
+    transfer.clean_old_imports()
+    library.start()
+    yield
+
+app = FastAPI(title="Echo Local Helper", lifespan=lifespan)
 logger = logging.getLogger("echo_helper")
 
 MAX_TEXT_BYTES = 5 * 1024 * 1024
@@ -78,7 +87,11 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
+
+app.include_router(library.router)
+app.include_router(transfer.router)
 
 class UserCreate(BaseModel):
     cloud_user_id: Optional[int] = None
@@ -332,7 +345,7 @@ def health_check():
         conn.close()
         return {
             "status": "ok",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "schema_version": schema_version,
             "data_dir": str(ECHO_DIR)
         } if fk_status == 1 else {"status": "error", "detail": "foreign keys disabled", "code": "validation_error"}

@@ -1,0 +1,259 @@
+"""Library, search, export and import. Uses a throwaway folder and a stand-in for the
+search model, so it touches none of your data and needs no download.
+
+    python test_library.py
+"""
+import os
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+os.environ["ECHO_DATA_DIR"] = tempfile.mkdtemp(prefix="echo-test-")
+
+import io
+import json
+import re
+import time
+import zipfile
+import zlib
+from pathlib import Path
+
+import numpy as np
+from docx import Document
+from fastapi.testclient import TestClient
+
+import embedding
+import extract
+import library
+import main
+import vectors
+
+DATA = Path(os.environ["ECHO_DATA_DIR"])
+model_installed = False
+
+
+def fake_embed(texts, query=False):
+    """Texts sharing words get close vectors: enough to test everything around the model."""
+    if not model_installed:
+        raise embedding.ModelMissing()
+    out = np.zeros((len(texts), embedding.DIM), dtype=np.float32)
+    for row, text in zip(out, texts):
+        for word in re.findall(r"\w+", embedding.normalize(text)):
+            row[zlib.crc32(word.encode()) % embedding.DIM] += 1
+        row[0] += 0.01
+    return out / np.linalg.norm(out, axis=1, keepdims=True)
+
+
+embedding.is_ready = lambda: model_installed
+embedding.embed = fake_embed
+
+
+def ok(message):
+    print(f"✅ {message}")
+
+
+SEA = "كان البحّار ينظر إلى الموج العالي والسفينة تبتعد عن المرفأ في الليل البارد. "
+CITY = "كانت المدينة تستيقظ ببطء والضوء يتسلل من بين الأبنية القديمة كأنه يستأذن الجدران. "
+
+
+def docx_book():
+    doc = Document()
+    doc.add_heading("الفصل الأول", 1)
+    doc.add_paragraph(CITY * 6)
+    doc.add_heading("الفصل الثاني", 1)
+    doc.add_paragraph(SEA * 6)
+    f = io.BytesIO()
+    doc.save(f)
+    return f.getvalue()
+
+
+def epub_book():
+    f = io.BytesIO()
+    with zipfile.ZipFile(f, "w") as z:
+        z.writestr("META-INF/container.xml", '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OPS/c.opf"/></rootfiles></container>')
+        z.writestr("OPS/c.opf", '<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>كتاب البحر</dc:title><dc:creator>كاتب</dc:creator></metadata>'
+                   '<manifest><item id="b" href="b.xhtml"/><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>')
+        z.writestr("OPS/a.xhtml", f"<html><head><title>x</title><style>p{{}}</style></head><body><h1>البداية</h1><p>{CITY}</p></body></html>")
+        z.writestr("OPS/b.xhtml", f"<html><body><h2>النهاية</h2><p>{SEA}</p></body></html>")
+    return f.getvalue()
+
+
+with TestClient(main.app, raise_server_exceptions=False) as http:
+    user = http.post("/users", json={"cloud_user_id": 1, "username": "a", "display_name": "a"}).json()["user_id"]
+    other = http.post("/users", json={"cloud_user_id": 2, "username": "b", "display_name": "b"}).json()["user_id"]
+
+    def upload(name, data, who=user, **form):
+        return http.post("/library", data={"user_id": who, **form}, files={"file": (name, data)})
+
+    def settled(book_id):
+        for _ in range(200):
+            book = http.get(f"/library/{book_id}").json()
+            if book["status"] in ("ready", "failed", "waiting_model"):
+                return book
+            time.sleep(0.05)
+        raise AssertionError(f"book {book_id} never finished: {book}")
+
+    def books(who=user):
+        return http.get("/library", params={"user_id": who}).json()["books"]
+
+    # ---- adding ----
+    txt = upload("مدينة.txt", (CITY * 30).encode()).json()
+    book = settled(txt["book_id"])
+    assert book["status"] == "waiting_model" and book["title"] == "مدينة" and book["passage_count"] >= 3
+    page = http.get(f"/library/{txt['book_id']}/passages", params={"limit": 2}).json()
+    assert len(page["passages"]) == 2 and page["total"] == book["passage_count"]
+    assert all(len(p["text"]) <= extract.MAX_CHARS for p in page["passages"])
+    assert http.post("/library/search", json={"user_id": user, "text": "x"}).json()["code"] == "model_missing"
+    ok("A book can be read before the search model is installed.")
+
+    model_installed = True
+    library.model_ready()
+    library._queue.join()
+    assert settled(txt["book_id"])["status"] == "ready"
+    ok("Waiting books continue by themselves once the model arrives.")
+
+    word = settled(upload("بحر.docx", docx_book(), author="كاتب ما").json()["book_id"])
+    assert word["status"] == "ready" and word["author"] == "كاتب ما" and word["passages_done"] == word["passage_count"]
+    chapters = {p["chapter"] for p in http.get(f"/library/{word['book_id']}/passages").json()["passages"]}
+    assert chapters == {"الفصل الأول", "الفصل الثاني"}
+    epub = settled(upload("x.epub", epub_book()).json()["book_id"])
+    assert (epub["title"], epub["author"], epub["status"]) == ("كتاب البحر", "كاتب", "ready")
+    assert [p["chapter"] for p in http.get(f"/library/{epub['book_id']}/passages").json()["passages"]] == ["البداية", "النهاية"]
+    old = settled(upload("قديم.txt", (SEA * 3).encode("cp1256", "ignore")).json()["book_id"])
+    assert "الموج" in http.get(f"/library/{old['book_id']}/passages").json()["passages"][0]["text"]
+    ok("Word, EPUB and old Windows text files are read with their chapters.")
+
+    res = upload("copy.txt", (CITY * 30).encode())
+    assert res.status_code == 409 and res.json()["code"] == "duplicate_book" and res.json()["book_id"] == txt["book_id"]
+    for name, data in (("a.exe", b"MZ"), ("a.pdf", b"text"), ("a.docx", b"text"), ("a.txt", b"%PDF-1.7")):
+        assert upload(name, data).json()["code"] == "unsupported_file_type"
+    assert upload("x.txt", b"hi", who=999).status_code == 400
+    empty = settled(upload("empty.txt", "قصير".encode()).json()["book_id"])
+    assert empty["status"] == "failed" and empty["error_code"] == "no_text"
+    assert settled(upload("broken.pdf", b"%PDF-1.4 garbage").json()["book_id"])["status"] == "failed"
+    assert len(list((DATA / "library").iterdir())) == len(books())
+    ok("Duplicates, wrong types and empty books are refused clearly, with no leftover files.")
+
+    # ---- search ----
+    def search(text, who=user, **extra):
+        return http.post("/library/search", json={"user_id": who, "text": text, **extra}).json()["results"]
+
+    hit = search("المَوْج العالي", limit=3)[0]
+    assert "الموج" in hit["text"] and hit["title"] and 0 <= hit["similarity"] <= 1
+    assert {h["book_id"] for h in search("المدينة", book_ids=[epub["book_id"]])} == {epub["book_id"]}
+    assert search("المدينة", who=other) == [] and search("المدينة", book_ids=[]) == []
+    ok("Search finds the right passage, ignores vowel marks, and never crosses users.")
+
+    # ---- partial export and import of the library ----
+    res = http.post("/export/library", json={"user_id": user, "book_ids": [word["book_id"], epub["book_id"]]})
+    assert res.status_code == 200 and "content-disposition" in res.headers
+    archive = res.content
+    assert http.post("/export/library", json={"user_id": other, "book_ids": [word["book_id"]]}).status_code == 404
+    assert http.post("/export/library", json={"user_id": user, "book_ids": []}).json()["code"] == "nothing_selected"
+
+    def inspect(data, who=user):
+        return http.post("/import", params={"user_id": who}, files={"file": ("x.echo", data)})
+
+    seen = inspect(archive, other).json()
+    assert [b["title"] for b in seen["books"]] == ["بحر", "كتاب البحر"] and all(b["ready_for_search"] for b in seen["books"])
+    embedding.embed = lambda *a, **k: (_ for _ in ()).throw(AssertionError("vectors were recomputed"))
+    done = http.post(f"/import/{seen['import_id']}/apply", json={"user_id": other, "keys": [seen["books"][1]["key"]]}).json()
+    embedding.embed = fake_embed
+    assert done["added"] == 1 and [b["title"] for b in books(other)] == ["كتاب البحر"] and books(other)[0]["status"] == "ready"
+    assert "الموج" in search("الموج", who=other)[0]["text"]
+    ok("Two of the books were exported, one was imported, and it was searchable without recomputing.")
+
+    again = inspect(archive, other).json()
+    assert [b["already_in_library"] for b in again["books"]] == [False, True]
+    done = http.post(f"/import/{again['import_id']}/apply", json={"user_id": other}).json()
+    assert (done["added"], done["skipped"]) == (1, 1)
+    assert http.post(f"/import/{again['import_id']}/apply", json={"user_id": other}).status_code == 404
+    ok("Importing again skips what is already there.")
+
+    # ---- partial export and import of a project ----
+    project = http.post("/projects", json={"user_id": user, "title": "رواية", "quote": "اقتباس"}).json()["project_id"]
+
+    def node(kind, name, parent=None, **extra):
+        return http.post("/nodes", json={"project_id": project, "parent_id": parent, "kind": kind, "name": name, **extra}).json()["node_id"]
+
+    part = node("folder", "الجزء الأول")
+    one = node("md", "الفصل ١", part, content="نص أول")
+    two = node("md", "الفصل ٢", part, content="نص ثان")
+    refs = node("folder", "مراجع")
+    image = node("png", "صورة", refs)
+    png = b"\x89PNG\r\n\x1a\nabc"
+    http.post(f"/nodes/{image}/upload", files={"file": ("a.png", png)})
+    http.post(f"/nodes/{two}/snapshots", json={"label": "قديمة"})
+    http.put(f"/nodes/{two}/content", json={"content": "نص ثان معدل"})
+
+    def tree(pid):
+        nodes = http.get("/nodes", params={"project_id": pid}).json()["nodes"]
+        names = {n["node_id"]: n["name"] for n in nodes}
+        return {(names.get(n["parent_id"]), n["name"]) for n in nodes}, nodes
+
+    res = http.post(f"/export/project/{project}", json={"node_ids": [two, refs]})
+    seen = inspect(res.content).json()
+    assert {n["name"] for n in seen["nodes"]} == {"الجزء الأول", "الفصل ٢", "مراجع", "صورة"}
+    key = {n["name"]: n["key"] for n in seen["nodes"]}
+    done = http.post(f"/import/{seen['import_id']}/apply", json={"user_id": user, "keys": [key["الفصل ٢"]]}).json()
+    names, nodes = tree(done["project_id"])
+    assert names == {("الجزء الأول", "الفصل ٢"), (None, "الجزء الأول")}
+    copy = next(n["node_id"] for n in nodes if n["name"] == "الفصل ٢")
+    assert http.get(f"/nodes/{copy}/content").json()["content"] == "نص ثان معدل"
+    assert [s["label"] for s in http.get(f"/nodes/{copy}/snapshots").json()["snapshots"]] == ["قديمة"]
+    ok("One chapter can be exported and imported alone, with its folder and snapshots.")
+
+    seen = inspect(http.post(f"/export/project/{project}", json={}).content).json()
+    done = http.post(f"/import/{seen['import_id']}/apply", json={"user_id": user, "target_project_id": project}).json()
+    names, nodes = tree(project)
+    assert done["added"] == 5 and (None, "الجزء الأول (2)") in names and (None, "الجزء الأول") in names
+    copies = [n for n in nodes if n["name"] == "صورة"]
+    assert len(copies) == 2 and all(http.get(f"/nodes/{n['node_id']}/file").content == png for n in copies)
+    ok("Importing into an existing project keeps both versions.")
+
+    # ---- hostile or damaged files ----
+    def forged(manifest, **files):
+        f = io.BytesIO()
+        with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("manifest.json", manifest if isinstance(manifest, str) else json.dumps(manifest))
+            for name, data in files.items():
+                z.writestr(name.replace("__", "/"), data)
+        return f.getvalue()
+
+    base = {"format": "echo-export", "version": 1, "kind": "project", "project": {"title": "x"}}
+    n = lambda k, parent=None, kind="folder", **e: {"key": k, "parent": parent, "kind": kind, "name": f"n{k}", **e}
+    for bad in (b"not a zip", forged("{"), forged("[]"), forged({**base, "format": "x"}), forged({**base, "nodes": "x"}),
+                forged({**base, "nodes": [n(1, 2), n(2, 1)]}), forged({**base, "nodes": [n(1), n(1)]}), forged({**base, "nodes": [n(1, 9)]}),
+                forged({**base, "nodes": [n(1, kind="exe")]}), forged({**base, "nodes": [{**n(1), "name": "../x"}]}), forged({**base, "nodes": [n("1")]})):
+        res = inspect(bad)
+        assert res.status_code == 400 and res.json()["code"] == "invalid_export", (res.status_code, res.text)
+    assert inspect(forged({**base, "version": 2, "nodes": []})).json()["code"] == "export_too_new"
+    before = len(http.get("/projects", params={"user_id": user}).json()["projects"]), len(list((DATA / "uploads").iterdir()))
+    for nodes_ in ([n(1, kind="png", file="a"), n(2, kind="png", file="missing")], [n(1, kind="png", file="a"), n(2, kind="png", file="b")], [n(1, kind="txt", content=5)],
+                   [n(1, kind="txt", snapshots=[{"content": "x", "origin": "zzz"}])]):
+        seen = inspect(forged({**base, "nodes": nodes_}, a=png, b=b"<script>")).json()
+        res = http.post(f"/import/{seen['import_id']}/apply", json={"user_id": user})
+        assert res.status_code == 400 and res.json()["code"] == "invalid_export", res.text
+    assert before == (len(http.get("/projects", params={"user_id": user}).json()["projects"]), len(list((DATA / "uploads").iterdir())))
+    seen = inspect(forged({**base, "nodes": [n(1, kind="link", url="javascript:alert(1)")]})).json()
+    done = http.post(f"/import/{seen['import_id']}/apply", json={"user_id": user}).json()
+    link = tree(done["project_id"])[1][0]["node_id"]
+    assert http.get(f"/nodes/{link}/content").json()["url"] == ""
+    assert http.post("/import/../../x/apply", json={"user_id": user}).status_code == 404
+    ok("Damaged or hostile files are refused and leave nothing half-imported.")
+
+    # ---- deleting and recovering ----
+    total = vectors.count()
+    path = http.get(f"/library/{word['book_id']}/file")
+    assert path.status_code == 200
+    assert http.delete(f"/library/{word['book_id']}").status_code == 200
+    assert vectors.count() == total - word["passage_count"] and http.get(f"/library/{word['book_id']}").status_code == 404
+    assert word["book_id"] not in {h["book_id"] for h in search("المدينة السفينة", limit=50)}
+    vectors.collection().delete(where={"book_id": epub["book_id"]})
+    library.start()
+    library._queue.join()
+    assert vectors.count() == total - word["passage_count"] and settled(epub["book_id"])["status"] == "ready"
+    assert not [f for f in (DATA / "imports").iterdir() if f.suffix == ".tmp"]
+    ok("Deleting removes everything, and lost vectors are rebuilt from the text.")
+
+print("\n🎉 ALL LIBRARY TESTS PASSED")
