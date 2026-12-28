@@ -14,20 +14,46 @@ from database import ECHO_DIR
 
 logger = logging.getLogger("echo_helper")
 
-# AraBERT classifies well but its vectors compare badly, so search has its own model (MIT license).
-MODEL_ID = "multilingual-e5-small"
-MODEL_URL = "https://huggingface.co/intfloat/multilingual-e5-small/resolve"
-MODEL_FILES = {"model.onnx": "onnx/model.onnx", "tokenizer.json": "onnx/tokenizer.json"}
-APPROX_BYTES = 487_000_000
-DIM = 384
-BATCH = 16
-MODEL_DIR = ECHO_DIR / "models" / MODEL_ID
-MARKER = MODEL_DIR / "installed.json"   # written last: its presence means the model is complete
+# AraBERT classifies well but its vectors compare badly, so search has its own model.
+# Each one lists its files, and how it was trained to be used: the text added in
+# front of queries and passages, and how one vector is made for a whole passage.
+MODELS = {
+    "multilingual-e5-small": {
+        "url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve",
+        "files": {"model.onnx": "onnx/model.onnx", "tokenizer.json": "onnx/tokenizer.json"},
+        "bytes": 487_000_000, "dim": 384, "query": "query: ", "passage": "passage: ", "pooling": "mean",  # MIT
+    },
+    "gte-multilingual-base-int8": {
+        "url": "https://huggingface.co/Teradata/gte-multilingual-base/resolve",
+        "files": {"model.onnx": "onnx/model_int8.onnx", "tokenizer.json": "tokenizer.json"},
+        "bytes": 357_000_000, "dim": 768, "query": "", "passage": "", "pooling": "cls",  # Apache 2.0
+    },
+    "bge-m3-int8": {
+        "url": "https://huggingface.co/Xenova/bge-m3/resolve",
+        "files": {"model.onnx": "onnx/sentence_transformers_int8.onnx", "tokenizer.json": "tokenizer.json"},
+        "bytes": 586_000_000, "dim": 1024, "query": "", "passage": "", "pooling": "cls",  # MIT
+    },
+}
+BATCH = 8
 
 _state_lock = threading.Lock()
-_state = {"downloading": False, "done": 0, "total": APPROX_BYTES, "error": None}
+_state = {}
 _load_lock = threading.Lock()
 _loaded = None
+
+
+def use(name):
+    """Chooses the model for everything that follows."""
+    global MODEL_ID, MODEL_URL, MODEL_FILES, DIM, MODEL_DIR, MARKER, _loaded
+    spec = MODELS[name]
+    MODEL_ID, MODEL_URL, MODEL_FILES, DIM = name, spec["url"], spec["files"], spec["dim"]
+    MODEL_DIR = ECHO_DIR / "models" / name
+    MARKER = MODEL_DIR / "installed.json"   # written last: its presence means the model is complete
+    _loaded = None
+    _state.update(downloading=False, done=0, total=spec["bytes"], error=None)
+
+
+use("multilingual-e5-small")
 
 
 class ModelMissing(Exception):
@@ -160,15 +186,22 @@ def _load():
 
 
 def embed(texts, query=False):
-    """Unit vectors, one row per text. The prefixes are part of how e5 was trained."""
+    """Unit vectors, one row per text."""
     import numpy as np
     tokenizer, session, inputs = _load()
-    prefix = "query: " if query else "passage: "
+    prefix = MODELS[MODEL_ID]["query" if query else "passage"]
     encoded = tokenizer.encode_batch([prefix + normalize(t) for t in texts])
     ids = np.array([e.ids for e in encoded], dtype=np.int64)
     mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
     feed = {"input_ids": ids, "attention_mask": mask, "token_type_ids": np.zeros_like(ids)}
-    hidden = session.run(None, {k: v for k, v in feed.items() if k in inputs})[0]
-    weights = mask[..., None].astype(np.float32)
-    vectors = (hidden * weights).sum(1) / weights.sum(1)
+    feed = {k: v for k, v in feed.items() if k in inputs}
+    if "sentence_embedding" in {o.name for o in session.get_outputs()}:
+        vectors = session.run(["sentence_embedding"], feed)[0]  # the model file already does this step
+    else:
+        hidden = session.run(None, feed)[0]
+        if MODELS[MODEL_ID]["pooling"] == "cls":
+            vectors = hidden[:, 0]
+        else:
+            weights = mask[..., None].astype(np.float32)
+            vectors = (hidden * weights).sum(1) / weights.sum(1)
     return (vectors / np.linalg.norm(vectors, axis=1, keepdims=True)).astype(np.float32)

@@ -1,6 +1,7 @@
 """ChromaDB store. It only holds vectors: the text is in SQLite, so it can always be rebuilt."""
 import threading
 
+import embedding
 from database import ECHO_DIR
 
 lock = threading.RLock()
@@ -16,8 +17,12 @@ def collection():
             path = ECHO_DIR / "chroma"
             path.mkdir(parents=True, exist_ok=True)
             client = chromadb.PersistentClient(str(path), settings=Settings(anonymized_telemetry=False))
+            name = f"passages_{embedding.MODEL_ID}"  # vectors of different models cannot be mixed
+            for old in client.list_collections():
+                if old.name != name:
+                    client.delete_collection(old.name)
             _collection = client.get_or_create_collection(
-                "library_passages", embedding_function=None, configuration={"hnsw": {"space": "cosine"}}
+                name, embedding_function=None, configuration={"hnsw": {"space": "cosine"}}
             )
         return _collection
 

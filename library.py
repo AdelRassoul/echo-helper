@@ -152,8 +152,11 @@ def start():
         done = conn.execute("SELECT COUNT(*) FROM library_chunk WHERE vector_ref IS NOT NULL").fetchone()[0]
         if done and vectors.count() < done:  # the chroma folder was deleted or restored from an old copy
             conn.execute("UPDATE library_chunk SET vector_ref = NULL")
-            conn.execute("UPDATE library_book SET status = 'queued' WHERE status = 'ready'")
-            conn.commit()
+        # Books prepared with an earlier search model are prepared again.
+        conn.execute("UPDATE library_chunk SET vector_ref = NULL WHERE vector_ref != ?", (embedding.MODEL_ID,))
+        conn.execute("""UPDATE library_book SET status = 'queued' WHERE status = 'ready' AND EXISTS
+                        (SELECT 1 FROM library_chunk c WHERE c.lib_book_id = library_book.lib_book_id AND c.vector_ref IS NULL)""")
+        conn.commit()
         for row in conn.execute("SELECT lib_book_id FROM library_book WHERE status NOT IN ('ready','failed') ORDER BY lib_book_id").fetchall():
             enqueue(row["lib_book_id"])
     finally:

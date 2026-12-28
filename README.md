@@ -26,7 +26,7 @@ The tests use a separate test user, not your own projects. `python test_library.
 Library search needs a model that is downloaded once (about 490 MB) and then works offline:
 
 ```
-python try_search.py
+python compare_models.py
 ```
 
 The endpoints are described in `API.md`. When the database format changes, a dated backup (`echo_local.v2.….bak.db`) is saved in the `Echo` folder first.

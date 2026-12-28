@@ -21,7 +21,7 @@ PROJECT_WEIGHT = 50     # a name from this project beats a common word from the 
 MIN_ECHO_LETTERS = 40
 ECHO_SIMILARITY = 0.90  # e5 gives even unrelated paragraphs 0.80 to 0.85
 ECHO_LEAD = 0.05        # and it must stand out from the writer's other paragraphs
-NEW_VECTORS_PER_CALL = 64
+NEW_VECTORS_PER_CALL = 24
 MAX_CACHED_VECTORS = 50000
 
 

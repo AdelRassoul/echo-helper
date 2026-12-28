@@ -295,4 +295,12 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert not [f for f in (DATA / "imports").iterdir() if f.suffix == ".tmp"]
     ok("Deleting removes everything, and lost vectors are rebuilt from the text.")
 
+    embedding.use("bge-m3-int8")
+    vectors._collection = None
+    library.start()
+    library._queue.join()
+    assert vectors.count() == total - word["passage_count"] and settled(epub["book_id"])["status"] == "ready"
+    assert "المدينة" in search("المدينة", limit=1)[0]["text"]
+    ok("Changing the search model prepares every book again by itself.")
+
 print("\n🎉 ALL LIBRARY TESTS PASSED")
