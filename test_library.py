@@ -84,6 +84,8 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     user = http.post("/users", json={"cloud_user_id": 1, "username": "a", "display_name": "a"}).json()["user_id"]
     other = http.post("/users", json={"cloud_user_id": 2, "username": "b", "display_name": "b"}).json()["user_id"]
 
+    http.headers["X-Echo-User"] = str(user)
+
     def upload(name, data, who=user, **form):
         return http.post("/library", data={"user_id": who, **form}, files={"file": (name, data)})
 
@@ -294,6 +296,42 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert vectors.count() == total - word["passage_count"] and settled(epub["book_id"])["status"] == "ready"
     assert not [f for f in (DATA / "imports").iterdir() if f.suffix == ".tmp"]
     ok("Deleting removes everything, and lost vectors are rebuilt from the text.")
+
+    # The writer's own projects are part of the library, and accounts stay apart.
+    def everywhere(text, who=user, **extra):
+        return http.post("/library/search", json={"user_id": who, "text": text, "sources": ["books", "writing"], "limit": 50, **extra}).json()
+
+    LAMP = "أطفأت العجوز فانوسها النحاسي وتركت الزقاق كله غارقًا في عتمة لا يعرفها سواها."
+    novel = http.post("/projects", json={"user_id": user, "title": "رواية الفانوس"}).json()["project_id"]
+    page = http.post("/nodes", json={"project_id": novel, "kind": "md", "name": "المشهد", "content": f"قصير\n{LAMP}"}).json()["node_id"]
+    first = everywhere("فانوس العجوز")
+    assert first["writing_pending"] >= 1 and page in {r.get("node_id") for r in first["results"][:2]}   # by its words, at once
+    library._queue.join()
+    then = everywhere(LAMP)
+    assert then["writing_pending"] == 0 and then["results"][0]["source"] == "writing" and then["results"][0]["similarity"] > 0.99
+    assert then["results"][0]["project_title"] == "رواية الفانوس" and then["results"][0]["index"] == 1
+    assert {r["source"] for r in everywhere("المدينة والعجوز")["results"]} == {"book", "writing"}
+    assert page not in {r.get("node_id") for r in everywhere(LAMP, exclude_node_id=page)["results"]}
+    assert all(r["source"] == "book" for r in search(LAMP, limit=50))
+    http.put(f"/nodes/{page}/content", json={"content": SEA, "base_revision": http.get(f"/nodes/{page}/content").json()["revision"]})
+    assert LAMP not in {r["text"] for r in everywhere(LAMP)["results"]}
+    ok("The writer's own projects are searched with the books, always as they are now.")
+
+    assert all(r["text"] != LAMP and r.get("project_id") != novel for r in everywhere("فانوس المدينة الموج", who=other)["results"])
+    stranger = {"X-Echo-User": str(other)}
+    book_id = epub["book_id"]
+    for method, path, body in [
+        ("GET", f"/library/{book_id}", None), ("GET", f"/library/{book_id}/passages", None), ("GET", f"/library/{book_id}/file", None),
+        ("PUT", f"/library/{book_id}", {"title": "x"}), ("DELETE", f"/library/{book_id}", None), ("POST", f"/library/{book_id}/retry", None),
+        ("GET", f"/projects/{novel}", None), ("DELETE", f"/projects/{novel}", None), ("GET", f"/nodes?project_id={novel}", None),
+        ("GET", f"/nodes/{page}/content", None), ("DELETE", f"/nodes/{page}", None), ("GET", f"/nodes/{page}/snapshots", None),
+        ("POST", "/nodes", {"project_id": novel, "kind": "md", "name": "y", "content": ""}),
+        ("POST", f"/export/project/{novel}", {}), ("GET", f"/users/{user}", None),
+    ]:
+        for headers in (stranger, {"X-Echo-User": ""}):
+            assert http.request(method, path, json=body, headers=headers).status_code == 404, (method, path)
+    assert http.get(f"/library/{book_id}").status_code == 200 and http.get(f"/nodes/{page}/content").status_code == 200
+    ok("One account cannot open, change or delete another account's books or projects.")
 
     embedding.use("multilingual-e5-small")
     vectors._collection = None

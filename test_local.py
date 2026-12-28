@@ -28,6 +28,7 @@ def main():
     res = session.post(f"{BASE_URL}/users", json=user_data)
     assert res.status_code == 200, f"Failed to create user: {res.json()}"
     user_id = res.json()["user_id"]
+    session.headers["X-Echo-User"] = str(user_id)
     assert res.json()["cloud_user_id"] == cloud_id
     print(f"✅ Created user ID: {user_id} with cloud_user_id: {cloud_id}")
     

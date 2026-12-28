@@ -5,6 +5,10 @@ CORS Allowed Origins: https://echo-mu-beryl.vercel.app, http://localhost:5173
 Database: SQLite (WAL mode, Foreign Keys ON) located at ~/Echo/echo_local.db
 Timestamps: All timestamps are ISO 8601 in UTC with Z (e.g., 2026-12-20T17:00:00Z).
 
+## Accounts
+Several accounts can use one computer. Every request sends the header X-Echo-User: <user_id>. Opening, changing or deleting a project, node, book or user that belongs to another account answers 404 not_found. Lists and searches only ever return the given user's data.
+This separates accounts inside Echo. It is not a password: anyone using the same Windows user can read the Echo folder.
+
 ## Standard Error Response Format
 All error responses return a JSON object with "detail" and "code":
 {
@@ -212,8 +216,10 @@ GET /library/{book_id}/file
 - Response (200): the original file.
 
 POST /library/search
-- Request: {"user_id": 1, "text": "string (1-5000)", "limit": 8, "book_ids": [1, 2] (optional)}
-- Response (200): {"results": [{"passage_id": 1, "book_id": 1, "title": "string", "author": "string|null", "chapter": "string|null", "position": 0, "text": "string", "similarity": 0.86}], "by_meaning": true}
+- Request: {"user_id": 1, "text": "string (1-5000)", "limit": 8, "book_ids": [1, 2] (optional), "sources": ["books", "writing"] (default: books only), "exclude_node_id": 5 (optional)}
+- Response (200): {"results": [{"source": "book", "passage_id": 1, "book_id": 1, "title": "string", "author": "string|null", "chapter": "string|null", "position": 0, "text": "string", "similarity": 0.86}], "by_meaning": true, "writing_pending": 0}
+- "writing" adds the user's own projects: {"source": "writing", "node_id": 5, "name": "string", "project_id": 1, "project_title": "string", "index": 3, "text": "string", "similarity": 0.8}. They are read from the files as saved now. writing_pending counts paragraphs still being prepared for search by meaning; they are already found by their words.
+- exclude_node_id leaves out the file being written, so it is not offered its own text.
 - Combines two searches: by meaning (the search model), and by words, where only passages containing every word of the text count. Until the model is installed only the word search runs and any shared word counts, by_meaning is false and similarity is null.
 - Note: the order is what matters. This model gives even unrelated texts a fairly high similarity. Use it for ordering, and don't show it as a percentage.
 

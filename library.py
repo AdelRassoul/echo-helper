@@ -6,8 +6,9 @@ import queue
 import sqlite3
 import threading
 import uuid
+from itertools import zip_longest
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field
 
 import embedding
 import extract
+import mywriting
 import vectors
 from arabic import stems
 from database import ECHO_DIR, get_db_connection
@@ -61,10 +63,28 @@ def save_upload(upload, target, limit):
 
 _queue = queue.Queue()
 _worker = None
+_writers = set()   # users whose own writing is waiting to be prepared
 
 
 def enqueue(book_id):
     _queue.put(book_id)
+
+
+def enqueue_writing(user_id):
+    if embedding.is_ready() and user_id not in _writers:
+        _writers.add(user_id)
+        _queue.put(("writing", user_id))
+
+
+def _prepare_writing(user_id):
+    """A few paragraphs at a time, so a long novel does not hold up a new book."""
+    _writers.discard(user_id)
+    conn = get_db_connection()
+    try:
+        if mywriting.prepare(conn, user_id):
+            enqueue_writing(user_id)
+    finally:
+        conn.close()
 
 
 def _set_status(conn, book_id, status, error=None):
@@ -132,11 +152,11 @@ def _prepare(book_id):
 
 def _run():
     while True:
-        book_id = _queue.get()
+        job = _queue.get()
         try:
-            _prepare(book_id)
+            _prepare_writing(job[1]) if isinstance(job, tuple) else _prepare(job)
         except Exception:
-            logger.exception("Library worker error on book %s", book_id)
+            logger.exception("Library worker error on %s", job)
         finally:
             _queue.task_done()
 
@@ -159,13 +179,20 @@ def start():
         conn.commit()
         for row in conn.execute("SELECT lib_book_id FROM library_book WHERE status NOT IN ('ready','failed') ORDER BY lib_book_id").fetchall():
             enqueue(row["lib_book_id"])
+        _enqueue_all_writing(conn)
     finally:
         conn.close()
+
+
+def _enqueue_all_writing(conn):
+    for row in conn.execute("SELECT DISTINCT user_id FROM project").fetchall():
+        enqueue_writing(row["user_id"])
 
 
 def model_ready():
     conn = get_db_connection()
     try:
+        _enqueue_all_writing(conn)
         for row in conn.execute("SELECT lib_book_id FROM library_book WHERE status = 'waiting_model' ORDER BY lib_book_id").fetchall():
             enqueue(row["lib_book_id"])
     finally:
@@ -185,6 +212,7 @@ def book_or_404(conn, book_id):
 def list_books(user_id: int):
     conn = get_db_connection()
     try:
+        enqueue_writing(user_id)
         rows = conn.execute(BOOK_SQL + " WHERE b.user_id = ? ORDER BY b.added_at DESC, b.lib_book_id DESC", (user_id,)).fetchall()
         return {"books": [dict(r) for r in rows]}
     finally:
@@ -232,7 +260,9 @@ class SearchBody(BaseModel):
     user_id: int
     text: str = Field(min_length=1, max_length=5000)
     limit: int = Field(default=8, ge=1, le=50)
-    book_ids: Optional[List[int]] = None
+    book_ids: Optional[List[int]] = None          # books only
+    sources: List[Literal["books", "writing"]] = ["books"]
+    exclude_node_id: Optional[int] = None         # writing only: the file being written now
 
 
 RANK_SMOOTHING = 60
@@ -273,28 +303,50 @@ def _word_search(conn, body, limit, every):
 def search(body: SearchBody):
     if not body.text.strip():
         fail(422, "invalid_body", "Search text is empty")
-    if body.book_ids == []:
-        return {"results": [], "by_meaning": embedding.is_ready()}
+    ready = embedding.is_ready()
+    vector = embedding.embed([body.text], query=True) if ready else None
     pool = max(30, body.limit * 3)
-    by_meaning = {}
-    if embedding.is_ready():
-        by_meaning = dict(vectors.search(body.user_id, embedding.embed([body.text], query=True), pool, body.book_ids))
+    meaning, by_word, found, pending = [], [[], []], {}, 0
     conn = get_db_connection()
     try:
-        by_word = _word_search(conn, body, pool, every=bool(by_meaning))
+        if "books" in body.sources and body.book_ids != []:
+            if ready:
+                meaning += [(("book", i), s) for i, s in vectors.search(body.user_id, vector, pool, body.book_ids)]
+            by_word[0] = [("book", i) for i in _word_search(conn, body, pool, every=bool(meaning))]
+        if "writing" in body.sources:
+            found, mine, by_word[1], pending = mywriting.search(
+                conn, body.user_id, body.text, vector[0] if ready else None, pool, body.exclude_node_id)
+            meaning += mine
+            if pending:
+                enqueue_writing(body.user_id)
+        # Similarity means the same in both collections, so they form one list.
+        meaning.sort(key=lambda x: -x[1])
+        similarity = dict(meaning)
+        words = [key for pair in zip_longest(*by_word) for key in pair if key]
+
         results = []
-        for chunk_id in combine(by_meaning, by_word)[:body.limit]:
-            similarity = by_meaning.get(chunk_id)
-            row = conn.execute(
-                """SELECT c.lib_chunk_id AS passage_id, b.lib_book_id AS book_id, b.title, b.author, c.chapter, c.position, c.text
-                   FROM library_chunk c JOIN library_book b ON b.lib_book_id = c.lib_book_id
-                   WHERE c.lib_chunk_id = ? AND b.user_id = ?""", (chunk_id, body.user_id)
-            ).fetchone()
+        for key in combine(similarity, words):
+            row = _book_result(conn, key[1], body.user_id) if key[0] == "book" else _writing_result(found[key])
             if row:
-                results.append({**dict(row), "similarity": None if similarity is None else round(max(0.0, min(1.0, similarity)), 4)})
-        return {"results": results, "by_meaning": embedding.is_ready()}
+                results.append({**row, "similarity": round(max(0.0, min(1.0, similarity[key])), 4) if key in similarity else None})
+            if len(results) == body.limit:
+                break
+        return {"results": results, "by_meaning": ready, "writing_pending": pending}
     finally:
         conn.close()
+
+
+def _book_result(conn, chunk_id, user_id):
+    row = conn.execute(
+        """SELECT 'book' AS source, c.lib_chunk_id AS passage_id, b.lib_book_id AS book_id, b.title, b.author, c.chapter, c.position, c.text
+           FROM library_chunk c JOIN library_book b ON b.lib_book_id = c.lib_book_id
+           WHERE c.lib_chunk_id = ? AND b.user_id = ?""", (chunk_id, user_id)).fetchone()
+    return dict(row) if row else None
+
+
+def _writing_result(place):
+    return {"source": "writing", "node_id": place.node_id, "name": place.name, "project_id": place.project_id,
+            "project_title": place.project_title, "index": place.paragraph.index, "text": place.paragraph.text[:5000]}
 
 
 @router.get("/library/{book_id}")

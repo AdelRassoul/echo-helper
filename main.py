@@ -1,8 +1,9 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Request
+from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Header, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List, Literal
 import sqlite3
@@ -32,6 +33,40 @@ logger = logging.getLogger("echo_helper")
 MAX_TEXT_BYTES = 5 * 1024 * 1024
 MAX_FILE_BYTES = 50 * 1024 * 1024
 FILE_SIGNATURES = {"pdf": b"%PDF", "png": b"\x89PNG\r\n\x1a\n"}
+
+
+# Accounts on one computer share this helper, so everything opened by its number
+# must belong to the account the page names in X-Echo-User. This keeps accounts apart
+# inside Echo; it is not a password, and the files are open to whoever uses this Windows user.
+OWNER_SQL = {
+    "projects": "SELECT user_id FROM project WHERE project_id = ?",
+    "nodes": "SELECT p.user_id FROM node n JOIN project p USING (project_id) WHERE n.node_id = ?",
+    "library": "SELECT user_id FROM library_book WHERE lib_book_id = ?",
+    "users": "SELECT user_id FROM app_user WHERE user_id = ?",
+}
+
+
+def belongs_to_someone_else(kind, number, user):
+    conn = get_db_connection()
+    try:
+        row = conn.execute(OWNER_SQL[kind], (int(number),)).fetchone()
+    finally:
+        conn.close()
+    return row is not None and str(row["user_id"]) != user
+
+
+@app.middleware("http")
+async def keep_accounts_apart(request: Request, call_next):
+    user = request.headers.get("X-Echo-User")
+    asked = re.match(r"/(?:export/)?(project|projects|nodes|library|users)/(\d{1,18})(?:/|$)", request.url.path)
+    checks = [("projects" if asked[1] == "project" else asked[1], asked[2])] if asked else []
+    in_project = request.query_params.get("project_id", "")
+    if in_project.isdecimal() and len(in_project) < 19:
+        checks.append(("projects", in_project))
+    for kind, number in checks:
+        if await run_in_threadpool(belongs_to_someone_else, kind, number, user):
+            return JSONResponse(status_code=404, content={"detail": "Not found for this user (X-Echo-User)", "code": "not_found"})
+    return await call_next(request)
 
 
 # Added before CORS on purpose: CORS wraps it, so a 500 still reaches the page
@@ -519,7 +554,9 @@ def delete_project(project_id: int):
         conn.close()
 
 @app.post("/nodes")
-def create_node(node: NodeCreate):
+def create_node(node: NodeCreate, x_echo_user: Optional[str] = Header(None)):
+    if belongs_to_someone_else("projects", node.project_id, x_echo_user):
+        raise HTTPException(status_code=404, detail={"detail": "Project not found", "code": "not_found"})
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
