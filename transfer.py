@@ -352,9 +352,7 @@ def _apply_library(conn, z, m, body, written):
             "INSERT INTO library_book (user_id, title, author, file_path, kind, size_bytes, sha256, n_words) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (body.user_id, _text(b.get("title"), 200, "كتاب"), _text(b.get("author"), 200), str(path), b["kind"], len(data), sha, sum(len(t.split()) for _, t in passages))
         ).lastrowid
-        ids = [conn.execute(
-            "INSERT INTO library_chunk (lib_book_id, chapter, position, n_words, text) VALUES (?, ?, ?, ?, ?)", (book_id, c, i, len(t.split()), t)
-        ).lastrowid for i, (c, t) in enumerate(passages)]
+        ids = library.add_passages(conn, book_id, passages)
         conn.commit()  # each book stands on its own: a later bad one doesn't undo it
         written.clear()
         if matrix is not None:

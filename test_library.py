@@ -22,6 +22,7 @@ import numpy as np
 from docx import Document
 from fastapi.testclient import TestClient
 
+import arabic
 import embedding
 import extract
 import library
@@ -39,7 +40,7 @@ def fake_embed(texts, query=False):
         raise embedding.ModelMissing()
     out = np.zeros((len(texts), embedding.DIM), dtype=np.float32)
     for row, text in zip(out, texts):
-        for word in re.findall(r"\w+", embedding.normalize(text)):
+        for word in re.findall(r"\w+", arabic.normalize(text)):
             row[zlib.crc32(word.encode()) % embedding.DIM] += 1
         row[0] += 0.01
     return out / np.linalg.norm(out, axis=1, keepdims=True)
@@ -104,8 +105,10 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     page = http.get(f"/library/{txt['book_id']}/passages", params={"limit": 2}).json()
     assert len(page["passages"]) == 2 and page["total"] == book["passage_count"]
     assert all(len(p["text"]) <= extract.MAX_CHARS for p in page["passages"])
-    assert http.post("/library/search", json={"user_id": user, "text": "x"}).json()["code"] == "model_missing"
-    ok("A book can be read before the search model is installed.")
+    early = http.post("/library/search", json={"user_id": user, "text": "مدينتها والجُدران"}).json()
+    assert early["by_meaning"] is False and "المدينة" in early["results"][0]["text"] and early["results"][0]["similarity"] is None
+    assert http.post("/library/search", json={"user_id": user, "text": 'سفينة" OR *'}).json()["results"] == []
+    ok("A book can be read, and searched by word, before the search model is installed.")
 
     model_installed = True
     library.model_ready()
@@ -143,6 +146,7 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert "الموج" in hit["text"] and hit["title"] and 0 <= hit["similarity"] <= 1
     assert {h["book_id"] for h in search("المدينة", book_ids=[epub["book_id"]])} == {epub["book_id"]}
     assert search("المدينة", who=other) == [] and search("المدينة", book_ids=[]) == []
+    assert len({arabic.stem(w) for w in ("السفينة", "والسفينة", "سفينتها", "سفينة", "بالسفينة")}) == 1
     ok("Search finds the right passage, ignores vowel marks, and never crosses users.")
 
     # ---- partial export and import of the library ----
@@ -280,6 +284,9 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert path.status_code == 200
     assert http.delete(f"/library/{word['book_id']}").status_code == 200
     assert vectors.count() == total - word["passage_count"] and http.get(f"/library/{word['book_id']}").status_code == 404
+    db = library.get_db_connection()
+    assert db.execute("SELECT COUNT(*) FROM library_words").fetchone()[0] == db.execute("SELECT COUNT(*) FROM library_chunk").fetchone()[0]
+    db.close()
     assert word["book_id"] not in {h["book_id"] for h in search("المدينة السفينة", limit=50)}
     vectors.collection().delete(where={"book_id": epub["book_id"]})
     library.start()

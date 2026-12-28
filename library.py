@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 import embedding
 import extract
 import vectors
+from arabic import stems
 from database import ECHO_DIR, get_db_connection
 
 logger = logging.getLogger("echo_helper")
@@ -71,6 +72,17 @@ def _set_status(conn, book_id, status, error=None):
     conn.commit()
 
 
+def add_passages(conn, book_id, passages):
+    """Stores the text and its word index; returns the new ids in order."""
+    ids = []
+    for i, (chapter, text) in enumerate(passages):
+        ids.append(conn.execute(
+            "INSERT INTO library_chunk (lib_book_id, chapter, position, n_words, text) VALUES (?, ?, ?, ?, ?)",
+            (book_id, chapter, i, len(text.split()), text)).lastrowid)
+        conn.execute("INSERT INTO library_words (rowid, stems) VALUES (?, ?)", (ids[-1], " ".join(stems(text))))
+    return ids
+
+
 def _prepare(book_id):
     conn = get_db_connection()
     try:
@@ -80,10 +92,7 @@ def _prepare(book_id):
         if not conn.execute("SELECT 1 FROM library_chunk WHERE lib_book_id = ? LIMIT 1", (book_id,)).fetchone():
             _set_status(conn, book_id, "extracting")
             passages = extract.make_passages(extract.read_book(book["file_path"], book["kind"]))
-            conn.executemany(
-                "INSERT INTO library_chunk (lib_book_id, chapter, position, n_words, text) VALUES (?, ?, ?, ?, ?)",
-                [(book_id, chapter, i, len(text.split()), text) for i, (chapter, text) in enumerate(passages)]
-            )
+            add_passages(conn, book_id, passages)
             conn.execute("UPDATE library_book SET n_words = ? WHERE lib_book_id = ?", (sum(len(t.split()) for _, t in passages), book_id))
             conn.commit()
 
@@ -223,29 +232,53 @@ class SearchBody(BaseModel):
     book_ids: Optional[List[int]] = None
 
 
+RANK_SMOOTHING = 60
+
+
+def _word_search(conn, body, limit):
+    """Passage ids, best first, by the words they share with the text (BM25)."""
+    terms = list(dict.fromkeys(stems(body.text)))[:40]
+    if not terms:
+        return []
+    sql = """SELECT library_words.rowid AS id FROM library_words JOIN library_chunk c ON c.lib_chunk_id = library_words.rowid
+             JOIN library_book b USING (lib_book_id) WHERE library_words MATCH ? AND b.user_id = ?"""
+    params = [" OR ".join(f'"{t}"' for t in terms), body.user_id]
+    if body.book_ids is not None:
+        sql += f" AND b.lib_book_id IN ({','.join('?' * len(body.book_ids))})"
+        params += body.book_ids
+    return [r["id"] for r in conn.execute(sql + " ORDER BY bm25(library_words) LIMIT ?", (*params, limit))]
+
+
 @router.post("/library/search")
 def search(body: SearchBody):
     if not body.text.strip():
         fail(422, "invalid_body", "Search text is empty")
     if body.book_ids == []:
-        return {"results": []}
-    try:
-        vector = embedding.embed([body.text], query=True)
-    except embedding.ModelMissing:
-        fail(409, "model_missing", "The search model is not installed yet")
-    hits = vectors.search(body.user_id, vector, body.limit, body.book_ids)
+        return {"results": [], "by_meaning": embedding.is_ready()}
+    pool = max(30, body.limit * 3)
+    by_meaning = {}
+    if embedding.is_ready():
+        by_meaning = dict(vectors.search(body.user_id, embedding.embed([body.text], query=True), pool, body.book_ids))
     conn = get_db_connection()
     try:
+        by_word = _word_search(conn, body, pool)
+        # Two different scales, so only the order in each list counts: a passage
+        # that is high in both comes first, and one list alone is still enough.
+        score = {}
+        for ranking in (by_meaning, by_word):
+            for rank, chunk_id in enumerate(ranking):
+                score[chunk_id] = score.get(chunk_id, 0) + 1 / (RANK_SMOOTHING + rank)
         results = []
-        for chunk_id, similarity in hits:
+        for chunk_id in sorted(score, key=score.get, reverse=True)[:body.limit]:
+            similarity = by_meaning.get(chunk_id)
             row = conn.execute(
                 """SELECT c.lib_chunk_id AS passage_id, b.lib_book_id AS book_id, b.title, b.author, c.chapter, c.position, c.text
                    FROM library_chunk c JOIN library_book b ON b.lib_book_id = c.lib_book_id
                    WHERE c.lib_chunk_id = ? AND b.user_id = ?""", (chunk_id, body.user_id)
             ).fetchone()
             if row:
-                results.append({**dict(row), "similarity": round(max(0.0, min(1.0, similarity)), 4)})
-        return {"results": results}
+                results.append({**dict(row), "similarity": None if similarity is None else round(max(0.0, min(1.0, similarity)), 4)})
+        return {"results": results, "by_meaning": embedding.is_ready()}
     finally:
         conn.close()
 

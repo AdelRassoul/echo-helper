@@ -6,10 +6,10 @@ import os
 import re
 import shutil
 import threading
-import unicodedata
 import urllib.error
 import urllib.request
 
+from arabic import normalize
 from database import ECHO_DIR
 
 logger = logging.getLogger("echo_helper")
@@ -140,13 +140,6 @@ def start_download(on_ready):
 
 
 # ---------- use ----------
-
-def normalize(text):
-    """Drops vowel marks and stretching, so كَتَبَ and كتب search alike."""
-    text = unicodedata.normalize("NFKC", text)
-    text = re.sub(r"[\u064b-\u065f\u0670\u0640]", "", text)
-    return re.sub(r"\s+", " ", text).strip()
-
 
 def _load():
     global _loaded

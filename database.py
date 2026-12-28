@@ -36,7 +36,7 @@ def get_current_schema_version(conn):
     except sqlite3.OperationalError:
         return 0
 
-LATEST_VERSION = 5
+LATEST_VERSION = 6
 
 def run_migrations():
     conn = get_db_connection()
@@ -456,6 +456,29 @@ def run_migrations():
             print("✅ Migration 5 completed successfully")
         except Exception as e:
             print(f"❌ Migration 5 failed: {e}")
+            conn.rollback()
+            raise
+
+    # Migration 6: word index of the library, used together with the search model
+    if current_version < 6:
+        print("🔄 Running migration 6: Library word index...")
+        from arabic import stems
+        cursor = conn.cursor()
+        try:
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("CREATE VIRTUAL TABLE library_words USING fts5(stems)")
+            for row in conn.execute("SELECT lib_chunk_id, text FROM library_chunk").fetchall():
+                cursor.execute("INSERT INTO library_words (rowid, stems) VALUES (?, ?)", (row["lib_chunk_id"], " ".join(stems(row["text"]))))
+            cursor.execute("""
+                CREATE TRIGGER trg_library_chunk_words AFTER DELETE ON library_chunk
+                BEGIN DELETE FROM library_words WHERE rowid = OLD.lib_chunk_id; END
+            """)
+            cursor.execute("INSERT INTO schema_version (version) VALUES (6)")
+            conn.commit()
+            print("✅ Migration 6 completed successfully")
+        except Exception as e:
+            print(f"❌ Migration 6 failed: {e}")
             conn.rollback()
             raise
 

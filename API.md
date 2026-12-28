@@ -24,7 +24,7 @@ Standard Codes:
 
 ## 1. Health & System
 GET /health
-- Response (200): {"status": "ok", "version": "0.2.0", "schema_version": 5, "data_dir": "/home/user/Echo"}
+- Response (200): {"status": "ok", "version": "0.2.0", "schema_version": 6, "data_dir": "/home/user/Echo"}
 
 ---
 
@@ -213,9 +213,9 @@ GET /library/{book_id}/file
 
 POST /library/search
 - Request: {"user_id": 1, "text": "string (1-5000)", "limit": 8, "book_ids": [1, 2] (optional)}
-- Response (200): {"results": [{"passage_id": 1, "book_id": 1, "title": "string", "author": "string|null", "chapter": "string|null", "position": 0, "text": "string", "similarity": 0.86}]}
-- Response (409): code model_missing.
-- Note: this model gives even unrelated texts a fairly high similarity. Use it for ordering, and don't show it as a percentage.
+- Response (200): {"results": [{"passage_id": 1, "book_id": 1, "title": "string", "author": "string|null", "chapter": "string|null", "position": 0, "text": "string", "similarity": 0.86}], "by_meaning": true}
+- Combines two searches: by meaning (the search model) and by shared words. Until the model is installed only the second runs, by_meaning is false and similarity is null.
+- Note: the order is what matters. This model gives even unrelated texts a fairly high similarity. Use it for ordering, and don't show it as a percentage.
 
 ## 8. Search model
 GET /models/embedding

@@ -10,6 +10,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 import embedding
+from arabic import fold as key, normalize
 from database import get_db_connection
 from library import fail
 
@@ -18,18 +19,14 @@ router = APIRouter()
 WORD = re.compile(r"[\u0621-\u063a\u0641-\u064a\u0671-\u06d3]+")
 PROJECT_WEIGHT = 50     # a name from this project beats a common word from the library
 MIN_ECHO_LETTERS = 40
-ECHO_SIMILARITY = 0.90  # e5 gives even unrelated paragraphs about 0.8
+ECHO_SIMILARITY = 0.90  # e5 gives even unrelated paragraphs 0.80 to 0.85
+ECHO_LEAD = 0.05        # and it must stand out from the writer's other paragraphs
 NEW_VECTORS_PER_CALL = 64
 MAX_CACHED_VECTORS = 50000
 
 
 def words(text):
-    return WORD.findall(embedding.normalize(text))
-
-
-def key(word):
-    """Matching ignores hamza, taa marbuta and alef maqsura, as people type quickly."""
-    return re.sub("[أإآٱ]", "ا", word).replace("ى", "ي").replace("ة", "ه")
+    return WORD.findall(normalize(text))
 
 
 # ---------- word suggestions ----------
@@ -138,7 +135,7 @@ def suggest(body: SuggestBody):
 # ---------- self-echo: has the writer already written something like this? ----------
 
 def _digest(text):
-    return hashlib.sha256(embedding.normalize(text).encode("utf-8", "replace")).hexdigest()
+    return hashlib.sha256(normalize(text).encode("utf-8", "replace")).hexdigest()
 
 
 def _long_enough(text):
@@ -204,7 +201,8 @@ def echoes(body: EchoBody):
             scores = matrix @ matrix[at]
             scores[at] = -1
             best = int(scores.argmax())
-            if scores[best] >= ECHO_SIMILARITY:
+            usual = float(np.median(np.delete(scores, at))) if len(rows) >= 10 else 0
+            if scores[best] >= ECHO_SIMILARITY and scores[best] - usual >= ECHO_LEAD:
                 node_id, name, title, index, text = places[rows[best]]
                 out.append({"paragraph": places[i][3], "node_id": node_id, "name": name, "project_title": title, "index": index,
                             "text": text[:2000], "similarity": round(min(1.0, float(scores[best])), 4)})
