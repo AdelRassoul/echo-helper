@@ -295,7 +295,7 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert not [f for f in (DATA / "imports").iterdir() if f.suffix == ".tmp"]
     ok("Deleting removes everything, and lost vectors are rebuilt from the text.")
 
-    embedding.use("bge-m3-int8")
+    embedding.use("multilingual-e5-small")
     vectors._collection = None
     library.start()
     library._queue.join()

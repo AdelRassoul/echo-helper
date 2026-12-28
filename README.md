@@ -23,10 +23,16 @@ The tests use a separate test user, not your own projects. `python test_library.
 
 ## Search model
 
-Library search needs a model that is downloaded once (about 490 MB) and then works offline:
+Library search uses BGE-M3 (compressed, 586 MB). The app downloads it once, then it works offline.
 
-```
-python compare_models.py
-```
+It was chosen by running `python compare_models.py`: 40 Arabic passages and 40 searches that mostly describe a passage without using its words. Results on an Intel i7-10510U laptop, 28 December 2026:
+
+| Model | Right passage first | In the first three | Passages a second | 300-page book | Size |
+|---|---|---|---|---|---|
+| multilingual-e5-small | 15 of 40 | 27 of 40 | 9.7 | 1.5 min | 487 MB |
+| gte-multilingual-base, int8 | 25 of 40 | 30 of 40 | 3.4 | 4.4 min | 357 MB |
+| **bge-m3, int8** | **28 of 40** | **37 of 40** | 2.2 | 6.8 min | 586 MB |
+
+The set is small and was written for this project, so it compares the models with each other; it is not a general score.
 
 The endpoints are described in `API.md`. When the database format changes, a dated backup (`echo_local.v2.….bak.db`) is saved in the `Echo` folder first.

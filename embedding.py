@@ -53,7 +53,8 @@ def use(name):
     _state.update(downloading=False, done=0, total=spec["bytes"], error=None)
 
 
-use("multilingual-e5-small")
+# The best of the three on Arabic (compare_models.py, results in README.md).
+use("bge-m3-int8")
 
 
 class ModelMissing(Exception):

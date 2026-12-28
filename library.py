@@ -238,14 +238,31 @@ class SearchBody(BaseModel):
 RANK_SMOOTHING = 60
 
 
-def _word_search(conn, body, limit):
+def match_terms(text, every):
+    """The word query. With the search model at work, only passages holding every
+    word count (a name, a phrase): sharing one common word pushed better results
+    down, 28 to 21 right of 40 in compare_models.py."""
+    terms = list(dict.fromkeys(stems(text)))[:40]
+    return (" AND " if every else " OR ").join(f'"{t}"' for t in terms)
+
+
+def combine(by_meaning, by_word):
+    """Ids, best first. The two searches score on different scales, so only the order in each counts."""
+    score = {}
+    for ranking in (by_meaning, by_word):
+        for rank, i in enumerate(ranking):
+            score[i] = score.get(i, 0) + 1 / (RANK_SMOOTHING + rank)
+    return sorted(score, key=score.get, reverse=True)
+
+
+def _word_search(conn, body, limit, every):
     """Passage ids, best first, by the words they share with the text (BM25)."""
-    terms = list(dict.fromkeys(stems(body.text)))[:40]
-    if not terms:
+    match = match_terms(body.text, every)
+    if not match:
         return []
     sql = """SELECT library_words.rowid AS id FROM library_words JOIN library_chunk c ON c.lib_chunk_id = library_words.rowid
              JOIN library_book b USING (lib_book_id) WHERE library_words MATCH ? AND b.user_id = ?"""
-    params = [" OR ".join(f'"{t}"' for t in terms), body.user_id]
+    params = [match, body.user_id]
     if body.book_ids is not None:
         sql += f" AND b.lib_book_id IN ({','.join('?' * len(body.book_ids))})"
         params += body.book_ids
@@ -264,15 +281,9 @@ def search(body: SearchBody):
         by_meaning = dict(vectors.search(body.user_id, embedding.embed([body.text], query=True), pool, body.book_ids))
     conn = get_db_connection()
     try:
-        by_word = _word_search(conn, body, pool)
-        # Two different scales, so only the order in each list counts: a passage
-        # that is high in both comes first, and one list alone is still enough.
-        score = {}
-        for ranking in (by_meaning, by_word):
-            for rank, chunk_id in enumerate(ranking):
-                score[chunk_id] = score.get(chunk_id, 0) + 1 / (RANK_SMOOTHING + rank)
+        by_word = _word_search(conn, body, pool, every=bool(by_meaning))
         results = []
-        for chunk_id in sorted(score, key=score.get, reverse=True)[:body.limit]:
+        for chunk_id in combine(by_meaning, by_word)[:body.limit]:
             similarity = by_meaning.get(chunk_id)
             row = conn.execute(
                 """SELECT c.lib_chunk_id AS passage_id, b.lib_book_id AS book_id, b.title, b.author, c.chapter, c.position, c.text

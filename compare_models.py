@@ -13,6 +13,7 @@ import numpy as np
 
 import embedding
 from arabic import stems
+from library import combine, match_terms
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -86,21 +87,14 @@ def word_orders():
     db.executemany("INSERT INTO w (rowid, stems) VALUES (?, ?)", [(i + 1, " ".join(stems(p))) for i, p in enumerate(PASSAGES)])
     out = []
     for q in QUERIES:
-        terms = " OR ".join(f'"{t}"' for t in dict.fromkeys(stems(q)))
+        terms = match_terms(q, every=True)
         out.append([r[0] - 1 for r in db.execute("SELECT rowid FROM w WHERE w MATCH ? ORDER BY bm25(w)", (terms,))] if terms else [])
     return out
 
 
 def merged(by_meaning, by_word):
     """Same rule as /library/search."""
-    out = []
-    for meaning, word in zip(by_meaning, by_word):
-        score = {}
-        for ranking in (list(meaning)[:30], word):
-            for rank, i in enumerate(ranking):
-                score[i] = score.get(i, 0) + 1 / (60 + rank)
-        out.append(sorted(range(len(PASSAGES)), key=lambda i: -score.get(i, 0)))
-    return out
+    return [combine(list(meaning), word) for meaning, word in zip(by_meaning, by_word)]
 
 
 def download():

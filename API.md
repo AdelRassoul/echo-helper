@@ -214,12 +214,12 @@ GET /library/{book_id}/file
 POST /library/search
 - Request: {"user_id": 1, "text": "string (1-5000)", "limit": 8, "book_ids": [1, 2] (optional)}
 - Response (200): {"results": [{"passage_id": 1, "book_id": 1, "title": "string", "author": "string|null", "chapter": "string|null", "position": 0, "text": "string", "similarity": 0.86}], "by_meaning": true}
-- Combines two searches: by meaning (the search model) and by shared words. Until the model is installed only the second runs, by_meaning is false and similarity is null.
+- Combines two searches: by meaning (the search model), and by words, where only passages containing every word of the text count. Until the model is installed only the word search runs and any shared word counts, by_meaning is false and similarity is null.
 - Note: the order is what matters. This model gives even unrelated texts a fairly high similarity. Use it for ordering, and don't show it as a percentage.
 
 ## 8. Search model
 GET /models/embedding
-- Response (200): {"id": "multilingual-e5-small", "state": "missing|downloading|ready|failed", "downloaded_bytes": 0, "total_bytes": 487000000, "error": "string|null", "dim": 384}
+- Response (200): {"id": "bge-m3-int8", "state": "missing|downloading|ready|failed", "downloaded_bytes": 0, "total_bytes": 586000000, "error": "string|null", "dim": 1024}
 POST /models/embedding/download
 - Starts or continues the download and returns the same object. The file is checked against its published checksum.
 
