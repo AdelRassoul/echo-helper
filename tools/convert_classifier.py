@@ -199,7 +199,12 @@ def main():
             tokenizer = Tokenizer.from_str(tokenizers[-1].decode("utf-8"))
             answers = []
             for model in (full, out / f"{name}.onnx"):
-                session = onnxruntime.InferenceSession(str(model), providers=["CPUExecutionProvider"])
+                options = onnxruntime.SessionOptions()
+                if model == full:   # half a gigabyte: read it from the disk as it is, slower but light
+                    options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+                    options.enable_cpu_mem_arena = False
+                    options.add_session_config_entry("session.disable_prepacking", "1")
+                session = onnxruntime.InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
                 rows = []
                 for text in SAMPLES:
                     e = tokenizer.encode(text)
@@ -208,7 +213,7 @@ def main():
                 del session
         print(f"\n{name}: {(out / f'{name}.onnx').stat().st_size / 1e6:.0f} MB, largest change in any score {np.abs(answers[0] - answers[1]).max():.3f}")
         for text, a, b in zip(SAMPLES, *answers):
-            print(f"  {labels[name][a.argmax()]} {a.max():.2f} -> {labels[name][b.argmax()]} {b.max():.2f}   {text[:45]}")
+            print(f"  {labels[name][a.argmax()]} {a.max():.2f} -> {labels[name][b.argmax()]} {b.max():.2f}   {text[:45]}", flush=True)
     assert tokenizers[0] == tokenizers[1], "the two models use different tokenizers"
     (out / "tokenizer.json").write_bytes(tokenizers[0])
     genre = Source(sys.argv[2]).json("genre_config.json")
