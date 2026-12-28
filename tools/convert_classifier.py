@@ -47,33 +47,64 @@ class Source:
                     yield name, np.frombuffer(raw, "<f4").reshape(t["shape"])
 
 
-def build(source, target):
-    """BertForSequenceClassification, written out operation by operation."""
+LIMIT = 64   # 7 of the 8 bits: older processors overflow with the full range
+
+
+def shrink(matrix, axis):
+    """Whole numbers from -64 to 64, and one scale per row or column."""
+    scale = np.maximum(np.abs(matrix).max(axis=axis, keepdims=True), 1e-12) / LIMIT
+    return np.round(matrix / scale).astype(np.int8), scale.astype(np.float32)
+
+
+def build(source, target, small=True):
+    """BertForSequenceClassification, written out operation by operation. The weights are
+    read one at a time, so this needs little memory. small=False keeps the full weights,
+    to compare with."""
     config = source.json("config.json")
     assert config["model_type"] == "bert" and config["hidden_act"] == "gelu"
     heads, hidden = config["num_attention_heads"], config["hidden_size"]
     head = hidden // heads
-    nodes, stored, used = [], {}, set()
-    for name, w in source.weights():
-        stored[name.removeprefix("bert.")] = w
+    nodes, tensors, roles = [], [], {}
+    big = open(str(target) + ".data", "wb") if not small else None
+
+    def keep(name, value):
+        if big and value.nbytes > 1000:
+            t = onnx.TensorProto(name=name, data_type=T.FLOAT, dims=value.shape, data_location=onnx.TensorProto.EXTERNAL)
+            for k, v in (("location", Path(big.name).name), ("offset", str(big.tell())), ("length", str(value.nbytes))):
+                t.external_data.add(key=k, value=v)
+            big.write(value.tobytes())
+            tensors.append(t)
+        else:
+            tensors.append(nh.from_array(value, name))
 
     def op(kind, inputs, out, **attrs):
         nodes.append(h.make_node(kind, inputs, [out], name=out, **attrs))
         return out
 
-    def weight(name, transpose=False):
-        used.add(name)
-        if transpose:
-            stored[name] = stored[name].T.copy()
+    def weight(name, role="plain"):
+        roles[name] = role
         return name
 
     def const(name, value, kind=np.int64):
-        stored[name] = np.array(value, dtype=kind)
-        used.add(name)
+        tensors.append(nh.from_array(np.array(value, dtype=kind), name))
         return name
 
     def dense(x, name, out):
-        return op("Add", [op("MatMul", [x, weight(name + ".weight", True)], out + "/mul"), weight(name + ".bias")], out)
+        w = weight(name + ".weight", "matrix")
+        if small:
+            nodes.append(h.make_node("DynamicQuantizeLinear", [x], [out + "/q", out + "/q_scale", out + "/q_zero"], name=out + "/q"))
+            y = op("Cast", [op("MatMulInteger", [out + "/q", w, out + "/q_zero"], out + "/int")], out + "/float", to=T.FLOAT)
+            y = op("Mul", [y, op("Mul", [out + "/q_scale", w + "/scale"], out + "/scale")], out + "/mul")
+        else:
+            y = op("MatMul", [x, w], out + "/mul")
+        return op("Add", [y, weight(name + ".bias")], out)
+
+    def lookup(name, out):
+        w = weight(name, "table")
+        if not small:
+            return op("Gather", [w, "input_ids"], out, axis=0)
+        y = op("Cast", [op("Gather", [w, "input_ids"], out + "/int", axis=0)], out + "/float", to=T.FLOAT)
+        return op("Mul", [y, op("Gather", [w + "/scale", "input_ids"], out + "/scale", axis=0)], out)
 
     def norm(x, name, out):
         nodes.append(h.make_node("LayerNormalization", [x, weight(name + ".weight"), weight(name + ".bias")], [out], name=out, axis=-1, epsilon=config["layer_norm_eps"]))
@@ -85,7 +116,7 @@ def build(source, target):
 
     # embeddings (the text is a single segment, so segment 0 everywhere)
     length = op("Shape", ["input_ids"], "length", start=1, end=2)
-    x = op("Gather", [weight("embeddings.word_embeddings.weight"), "input_ids"], "words", axis=0)
+    x = lookup("embeddings.word_embeddings.weight", "words")
     x = op("Add", [x, op("Slice", [weight("embeddings.position_embeddings.weight"), "from0", length], "places")], "with_places")
     x = op("Add", [x, op("Gather", [weight("embeddings.token_type_embeddings.weight"), "zero"], "segment", axis=0)], "with_segment")
     x = norm(x, "embeddings.LayerNorm", "embedded")
@@ -114,13 +145,25 @@ def build(source, target):
     pooled = op("Tanh", [dense(op("Gather", [x, "zero"], "cls", axis=1), "pooler.dense", "pooler")], "pooled")
     nodes.append(h.make_node("Identity", [dense(pooled, "classifier", "class")], ["logits"], name="logits"))
 
-    left = {n for n in stored if n not in used and not n.endswith("position_ids")}
-    assert not left, f"weights not used: {left}"
+    for full_name, w in source.weights():
+        name = full_name.removeprefix("bert.")
+        if name.endswith("position_ids"):
+            continue
+        role = roles.pop(name)   # an unknown weight stops here
+        if role == "matrix":
+            w = np.ascontiguousarray(w.T)
+        if small and role != "plain":
+            w, scale = shrink(w, 0 if role == "matrix" else 1)
+            keep(name + "/scale", scale.ravel() if role == "matrix" else scale)
+        keep(name, w)
+    assert not roles, f"weights not found: {list(roles)}"
+    if big:
+        big.close()
     graph = h.make_graph(
         nodes, "classifier",
         [h.make_tensor_value_info(n, T.INT64, ["batch", "length"]) for n in ("input_ids", "attention_mask")],
         [h.make_tensor_value_info("logits", T.FLOAT, ["batch", len(config["id2label"])])],
-        [nh.from_array(stored[n], n) for n in sorted(used)])
+        tensors)
     model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)])
     model.ir_version = 8
     onnx.save(model, str(target))
@@ -141,7 +184,6 @@ def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
     import onnxruntime
-    from onnxruntime.quantization import QuantType, quantize_dynamic
     from tokenizers import Tokenizer
     out = Path(sys.argv[3])
     out.mkdir(parents=True, exist_ok=True)
@@ -150,9 +192,8 @@ def main():
         source = Source(path)
         with tempfile.TemporaryDirectory() as tmp:
             full = Path(tmp) / "full.onnx"
-            labels[name] = build(source, full)
-            # Per channel, so one large value in a row does not blur the others.
-            quantize_dynamic(str(full), str(out / f"{name}.onnx"), weight_type=QuantType.QInt8, per_channel=True, reduce_range=True)
+            labels[name] = build(source, full, small=False)
+            build(source, out / f"{name}.onnx")
             with source.open("tokenizer.json") as f:
                 tokenizers.append(f.read())
             tokenizer = Tokenizer.from_str(tokenizers[-1].decode("utf-8"))
