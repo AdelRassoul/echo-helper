@@ -27,6 +27,7 @@ import extract
 import library
 import main
 import vectors
+import writing
 
 DATA = Path(os.environ["ECHO_DATA_DIR"])
 model_installed = False
@@ -241,6 +242,37 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert http.get(f"/nodes/{link}/content").json()["url"] == ""
     assert http.post("/import/../../x/apply", json={"user_id": user}).status_code == 404
     ok("Damaged or hostile files are refused and leave nothing half-imported.")
+
+    # ---- help while writing ----
+    book = http.post("/projects", json={"user_id": user, "title": "كتابة"}).json()["project_id"]
+    file = lambda name, text: http.post("/nodes", json={"project_id": book, "kind": "md", "name": name, "content": text}).json()["node_id"]
+    first = file("أول", "وصل شهريار إلى القصر. قال شهريار إن الليل طويل. الليل طويل دائما. الليل طويل. ثم كتب شه")
+
+    def suggest(prefix="", previous="", who=user):
+        return http.post("/writing/suggest", json={"user_id": who, "project_id": book, "prefix": prefix, "previous": previous})
+
+    suggest("شه")
+    for _ in range(100):
+        if user not in writing._building:
+            break
+        time.sleep(0.05)
+    assert suggest("شه").json()["words"] == ["شهريار"]
+    assert "المدينة" in suggest("المد").json()["words"] and "الأبنية" in suggest("الابن").json()["words"]
+    assert suggest("", "الليل").json()["words"] == ["طويل"]
+    assert suggest("ش").json()["words"] == [] and suggest("شهريار").json()["words"] == [] and suggest("شه", who=other).status_code == 404
+    ok("Suggestions come from the project first, then the library, and never offer half-typed words.")
+
+    second = file("ثان", "سطر قصير\n" + CITY)
+    unlike = "وصفة العدس بالكمون والبصل المقلي على نار هادئة لمدة ساعة كاملة"
+    echo = lambda paragraphs, node=first: http.post("/writing/echoes", json={"user_id": user, "node_id": node, "paragraphs": paragraphs}).json()
+    found = echo([unlike, "", CITY.replace("ببطء", "بهدوء")])
+    assert [(e["paragraph"], e["node_id"], e["index"]) for e in found["echoes"]] == [(2, second, 1)] and found["pending"] == 0
+    assert echo(["سطر", CITY], second)["echoes"] == []
+    assert [e["index"] for e in echo([CITY, unlike, CITY], second)["echoes"]] == [2, 0]
+    model_installed = False
+    assert echo([CITY])["code"] == "model_missing"
+    model_installed = True
+    ok("Self-echo finds a similar paragraph elsewhere, and never a paragraph's own older version.")
 
     # ---- deleting and recovering ----
     total = vectors.count()

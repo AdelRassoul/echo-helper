@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 
 import library
 import transfer
+import writing
 from database import get_db_connection, ECHO_DIR
 
 @asynccontextmanager
@@ -92,6 +93,7 @@ app.add_middleware(
 
 app.include_router(library.router)
 app.include_router(transfer.router)
+app.include_router(writing.router)
 
 class UserCreate(BaseModel):
     cloud_user_id: Optional[int] = None

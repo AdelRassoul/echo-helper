@@ -24,7 +24,7 @@ Standard Codes:
 
 ## 1. Health & System
 GET /health
-- Response (200): {"status": "ok", "version": "0.2.0", "schema_version": 4, "data_dir": "/home/user/Echo"}
+- Response (200): {"status": "ok", "version": "0.2.0", "schema_version": 5, "data_dir": "/home/user/Echo"}
 
 ---
 
@@ -246,3 +246,14 @@ POST /import/{import_id}/apply
 
 DELETE /import/{import_id}
 - Forgets an import that was not applied. Leftovers are cleared after a day.
+
+## 10. Help while writing
+POST /writing/suggest
+- Request: {"user_id": 1, "project_id": 1, "prefix": "string (the letters typed so far)", "previous": "string (the word before)"}
+- Response (200): {"words": ["string"]}, at most 3. With an empty prefix they are guesses for the next word. Words come from this project first, then the library. Matching ignores hamza, taa marbuta and vowel marks. The first answers after the library changes may be based on the project alone.
+
+POST /writing/echoes
+- Request: {"user_id": 1, "node_id": 1, "paragraphs": ["string"]} (the open file's current paragraphs)
+- Response (200): {"echoes": [{"paragraph": 2, "node_id": 5, "name": "string", "project_title": "string", "index": 0, "text": "string", "similarity": 0.93}], "pending": 0}
+- paragraph is the position in the request. Only paragraphs with at least 40 letters are compared. While pending is above 0, call again to finish computing.
+- Response (409): code model_missing.

@@ -36,7 +36,7 @@ def get_current_schema_version(conn):
     except sqlite3.OperationalError:
         return 0
 
-LATEST_VERSION = 4
+LATEST_VERSION = 5
 
 def run_migrations():
     conn = get_db_connection()
@@ -440,6 +440,22 @@ def run_migrations():
             print("✅ Migration 4 completed successfully")
         except Exception as e:
             print(f"❌ Migration 4 failed: {e}")
+            conn.rollback()
+            raise
+
+    # Migration 5: remembered paragraph vectors, so self-echo only computes what changed
+    if current_version < 5:
+        print("🔄 Running migration 5: Paragraph vectors...")
+        cursor = conn.cursor()
+        try:
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("CREATE TABLE paragraph_vector (hash TEXT NOT NULL, model TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY (hash, model))")
+            cursor.execute("INSERT INTO schema_version (version) VALUES (5)")
+            conn.commit()
+            print("✅ Migration 5 completed successfully")
+        except Exception as e:
+            print(f"❌ Migration 5 failed: {e}")
             conn.rollback()
             raise
 
