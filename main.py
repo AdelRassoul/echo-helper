@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 
+import analysis
 import library
 import transfer
 import writing
@@ -129,6 +130,7 @@ app.add_middleware(
 app.include_router(library.router)
 app.include_router(transfer.router)
 app.include_router(writing.router)
+app.include_router(analysis.router)
 
 class UserCreate(BaseModel):
     cloud_user_id: Optional[int] = None

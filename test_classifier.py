@@ -1,0 +1,113 @@
+"""Text preparation, paragraph labels and project analysis. Uses a throwaway folder and
+stand-in models, so it touches none of your data.
+
+    python test_classifier.py
+"""
+import os
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+os.environ["ECHO_DATA_DIR"] = tempfile.mkdtemp(prefix="echo-test-")
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+import analysis
+import classifier
+import main
+
+# Input and the answer of the original ArabertPreprocessor("aubmindlab/bert-base-arabertv02").
+PREPARED = [
+    ("قالَ: «مرحبًا!!!!» ثمّ... سكـــت، عام ١٩٩٥م؛ 50% (تقريبًا)",
+     "قال : « مرحبا ! ! » ثم . . سكت ، عام 1995 م ؛ 50 % ( تقريبا )"),
+    ("راسلني a@b.com أو زر http://x.com/a?b=1 يا @user",
+     "راسلني [رابط] أو زر [رابط] يا [مستخدم]"),
+    ("<b>نص</b><br />سطر\nجديد/قديم &amp; آخر",
+     "نص سطر جديد - قديم آخر"),
+    ("ههههههه 12كتاب كتاب12 ﴿آية﴾ ﷺ 😀",
+     "هه 12 كتاب كتاب 12 آية"),
+    ("يا ليلُ الصبُّ متى غدُهُ\n   أقيامُ الساعةِ موعدُهُ",
+     "يا ليل الصب متى غده أقيام الساعة موعده"),
+]
+for text, expected in PREPARED:
+    assert classifier.prepare(text) == expected, text
+print("✅ Text is prepared exactly as it was for training.")
+
+TYPES = ["رواية", "سيناريو ومسرح", "شعر", "مقال", "خبر صحفي", "مدونة", "سيرة ومذكرات", "نص ديني"]
+GENRES = ["poetry", "أدبي", "جريمة"]
+calls = []
+
+
+def fake(texts, what):
+    calls.append((what, len(texts)))
+    if what == "genre":
+        return np.array([[0.1, 0.2, 0.9 if "المحقق" in t else 0.3] for t in texts])
+    out = np.full((len(texts), 8), 0.01)
+    for row, t in zip(out, texts):
+        if "ليل" in t:
+            row[2] = 0.93
+        elif "المحقق" in t:
+            row[0] = 0.93
+        elif "رأيي" in t:
+            row[3] = 0.93
+        else:
+            row[0], row[3] = 0.45, 0.49
+    return out
+
+
+ready = False
+classifier.is_ready = lambda: ready
+classifier.classify = fake
+classifier._load = lambda: ({"type": TYPES, "genre": GENRES, "genre_threshold": 0.4}, None, None)
+
+NOVEL = "دخل المحقق الغرفة بهدوء ونظر إلى النافذة المكسورة ثم انحنى يلتقط زرًا صغيرًا من السجادة القديمة. " * 2
+OPINION = "في رأيي أن المدينة تحتاج إلى حدائق أكثر من حاجتها إلى الأبراج، وهذا ما يغفله المخططون دائمًا. " * 2
+UNSURE = "كانت الأوراق على الطاولة والساعة تشير إلى العاشرة، ولم يكن في البيت أحد غير القطة النائمة. " * 2
+VERSES = ["يا ليل الصب متى غده", "أقيام الساعة موعده", "رقد السمار فأرقه", "أسف للبين يردده"]
+
+with TestClient(main.app, raise_server_exceptions=False) as http:
+    user, other = (http.post("/users", json={"cloud_user_id": i, "username": str(i), "display_name": "x"}).json()["user_id"] for i in (1, 2))
+    http.headers["X-Echo-User"] = str(user)
+    project = http.post("/projects", json={"user_id": user, "title": "رواية"}).json()["project_id"]
+    paragraphs = [*VERSES, "", NOVEL, OPINION, UNSURE, "قصير"]
+    node = http.post("/nodes", json={"project_id": project, "kind": "md", "name": "a", "content": "\n".join(paragraphs)}).json()["node_id"]
+
+    def labels(texts, who=user):
+        return http.post("/writing/labels", json={"user_id": who, "node_id": node, "paragraphs": texts})
+
+    assert labels(paragraphs).json()["code"] == "classifier_missing"
+    early = http.get(f"/projects/{project}/analysis").json()
+    assert early["types"] is None and early["style"]["words"] > 50 and early["classifier"] is False
+    ready = True
+    got = labels(paragraphs).json()
+    by = {x["paragraph"]: x for x in got["labels"]}
+    assert got["pending"] == 0 and [by[i]["type"] for i in range(4)] == ["شعر"] * 4 and all(by[i]["show"] for i in range(4))
+    assert by[5]["show"] and by[5]["type"] == "رواية" and 8 not in by
+    assert by[6]["type"] == "مقال" and not by[6]["show"]      # sure, but not a type it is reliable at
+    assert by[7]["certainty"] == "uncertain" and not by[7]["show"]
+    print("✅ Verses are judged together, and only sure, reliable labels are shown.")
+
+    calls.clear()
+    labels(paragraphs)
+    assert calls == []
+    labels([*paragraphs, NOVEL + "أضاف سطرًا"])
+    assert calls == [("type", 1)]
+    many = labels([f"{UNSURE} {i}" for i in range(20)]).json()
+    assert many["pending"] == 12 and len(many["labels"]) == 8
+    assert labels(paragraphs, other).status_code == 404
+    assert http.get(f"/projects/{project}/analysis", headers={"X-Echo-User": str(other)}).status_code == 404
+    print("✅ Only changed paragraphs are read again, a few at a time, and only for their owner.")
+
+    text = "\n".join([NOVEL] * 5 + ["- من أنت؟", "- لا أحد!"])
+    big = http.post("/projects", json={"user_id": user, "title": "ثانٍ"}).json()["project_id"]
+    http.post("/nodes", json={"project_id": big, "kind": "md", "name": "a", "content": text})
+    seen = http.get(f"/projects/{big}/analysis").json()
+    assert seen["types"][0]["name"] == "رواية" and seen["types"][0]["certainty"] == "confident" and [g["name"] for g in seen["genres"]] == ["جريمة"]
+    assert seen["read"] == 5 and "المحقق" in seen["topics"] and 0 < seen["style"]["dialogue"] < 0.1 and seen["style"]["questions"] > 0
+    empty = http.post("/projects", json={"user_id": user, "title": "فارغ"}).json()["project_id"]
+    nothing = http.get(f"/projects/{empty}/analysis").json()
+    assert nothing["enough"] is False and nothing["types"] is None and nothing["topics"] == []
+    print("✅ The project analysis counts honestly and says when there is too little text.")
+
+print("\n🎉 ALL CLASSIFIER TESTS PASSED")

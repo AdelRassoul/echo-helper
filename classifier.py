@@ -53,3 +53,45 @@ def prepare(text):
     text = re.sub(r"([\u0621-\u063A\u0641-\u064A\u0660-\u066C]+)(\d+)", r" \1 \2 ", text)
     text = _REJECTED.sub(" ", text.replace("/", "-"))
     return " ".join(text.replace("\ufe0f", "").split())
+
+
+# ---------- use ----------
+
+def _load():
+    global _loaded
+    with _load_lock:
+        if _loaded is None:
+            if not is_ready():
+                raise ModelMissing()
+            import onnxruntime
+            from tokenizers import Tokenizer
+            labels = json.loads((MODEL_DIR / "labels.json").read_text(encoding="utf-8"))
+            tokenizer = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
+            tokenizer.enable_truncation(labels["max_len"])
+            tokenizer.enable_padding(pad_id=tokenizer.token_to_id("[PAD]"), pad_token="[PAD]")
+            options = onnxruntime.SessionOptions()
+            options.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 2)
+            sessions = {name: onnxruntime.InferenceSession(str(MODEL_DIR / f"{name}.onnx"), options, providers=["CPUExecutionProvider"]) for name in ("type", "genre")}
+            _loaded = (labels, tokenizer, sessions)
+        return _loaded
+
+
+def classify(texts, what):
+    """One row of scores per text: "type" adds up to 1, each "genre" stands alone from 0 to 1."""
+    import numpy as np
+    labels, tokenizer, sessions = _load()
+    rows = []
+    for i in range(0, len(texts), BATCH):
+        encoded = tokenizer.encode_batch([prepare(t[:labels["max_chars"]]) for t in texts[i:i + BATCH]])
+        rows.append(sessions[what].run(None, {
+            "input_ids": np.array([e.ids for e in encoded], dtype=np.int64),
+            "attention_mask": np.array([e.attention_mask for e in encoded], dtype=np.int64)})[0])
+    logits = np.vstack(rows)
+    if what == "genre":
+        return 1 / (1 + np.exp(-logits))
+    powers = np.exp(logits - logits.max(1, keepdims=True))
+    return powers / powers.sum(1, keepdims=True)
+
+
+def certainty(score):
+    return "confident" if score >= 0.7 else "likely" if score >= 0.5 else "uncertain"

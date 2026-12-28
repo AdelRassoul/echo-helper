@@ -36,7 +36,7 @@ def get_current_schema_version(conn):
     except sqlite3.OperationalError:
         return 0
 
-LATEST_VERSION = 6
+LATEST_VERSION = 7
 
 def run_migrations():
     conn = get_db_connection()
@@ -479,6 +479,31 @@ def run_migrations():
             print("✅ Migration 6 completed successfully")
         except Exception as e:
             print(f"❌ Migration 6 failed: {e}")
+            conn.rollback()
+            raise
+
+    # Migration 7: the classifier's types and genres, in the order of its answers (id = place + 1)
+    if current_version < 7:
+        print("🔄 Running migration 7: Classifier types and genres...")
+        cursor = conn.cursor()
+        try:
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.executemany("INSERT OR IGNORE INTO GENRE_TYPE (type_id, name_en, name_ar) VALUES (?, ?, ?)", [(i + 1, en, ar) for i, (en, ar) in enumerate([
+                ("novel", "رواية"), ("script", "سيناريو ومسرح"), ("poetry", "شعر"), ("article", "مقال"),
+                ("news", "خبر صحفي"), ("blog", "مدونة"), ("memoir", "سيرة ومذكرات"), ("religious", "نص ديني")])])
+            cursor.executemany("INSERT OR IGNORE INTO GENRE (genre_id, name_en, name_ar) VALUES (?, ?, ?)", [(i + 1, en, ar) for i, (en, ar) in enumerate([
+                ("poetry", "شعر"), ("literary", "أدبي"), ("children", "أطفال"), ("academic", "أكاديمي"), ("social", "اجتماعي"), ("economic", "اقتصادي"),
+                ("historical", "تاريخي"), ("cultural", "ثقافي"), ("crime", "جريمة"), ("science fiction", "خيال علمي"), ("drama", "دراما"), ("religious", "ديني"),
+                ("horror", "رعب"), ("romance", "رومانسية"), ("political", "سياسي"), ("personal", "شخصي"), ("fantasy", "فانتازيا"),
+                ("philosophical", "فلسفية"), ("comedy", "كوميديا"), ("adventure", "مغامرة"), ("realism", "واقعية")])])
+            cursor.execute("""INSERT OR IGNORE INTO MODEL (name, version_tag, local_path, is_production, created_at)
+                              VALUES ('echo-arabert', 'v24', 'models/echo-arabert', 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))""")
+            cursor.execute("INSERT INTO schema_version (version) VALUES (7)")
+            conn.commit()
+            print("✅ Migration 7 completed successfully")
+        except Exception as e:
+            print(f"❌ Migration 7 failed: {e}")
             conn.rollback()
             raise
 

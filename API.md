@@ -28,7 +28,7 @@ Standard Codes:
 
 ## 1. Health & System
 GET /health
-- Response (200): {"status": "ok", "version": "0.2.0", "schema_version": 6, "data_dir": "/home/user/Echo"}
+- Response (200): {"status": "ok", "version": "0.2.0", "schema_version": 7, "data_dir": "/home/user/Echo"}
 
 ---
 
@@ -263,3 +263,21 @@ POST /writing/echoes
 - Response (200): {"echoes": [{"paragraph": 2, "node_id": 5, "name": "string", "project_title": "string", "index": 0, "text": "string", "similarity": 0.93}], "pending": 0}
 - paragraph is the position in the request. Only paragraphs with at least 40 letters are compared. While pending is above 0, call again to finish computing.
 - Response (409): code model_missing.
+
+---
+
+## 11. Classifier and project analysis
+The classifier is the project's own: AraBERT fine-tuned for text type and genre. Its files go in Echo/models/echo-arabert.
+
+GET /models/classifier
+- Response (200): {"id": "echo-arabert", "state": "missing|ready"}
+
+POST /writing/labels
+- Request: {"user_id": 1, "node_id": 5, "paragraphs": ["string"]}
+- Response (200): {"labels": [{"paragraph": 0, "type": "شعر", "confidence": 0.93, "certainty": "confident|likely|uncertain", "show": true}], "pending": 0}
+- Response (409): code classifier_missing.
+- Works like /writing/echoes: a few new paragraphs per call; repeat while pending is above 0. Short neighbours (verses, dialogue) are judged together. show is true only from 0.7 up, and only for the types it is reliable at.
+
+GET /projects/{project_id}/analysis
+- Response (200): {"files": 3, "passages": 50, "read": 40, "enough": true, "classifier": true, "types": [{"name", "score", "certainty"}] or null, "genres": [same] or null, "style": {"words", "words_per_sentence", "variety", "dialogue", "questions"}, "topics": ["string"], "close_books": {"books": [{"title", "paragraphs"}], "compared": 40}}
+- types and genres need at least 3 passages. Long projects are read as 40 passages spread evenly (read).
