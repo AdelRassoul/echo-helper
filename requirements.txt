@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+python-multipart
+
+# only for test_local.py
+requests
