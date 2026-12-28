@@ -120,7 +120,7 @@ def build(source, target):
         nodes, "classifier",
         [h.make_tensor_value_info(n, T.INT64, ["batch", "length"]) for n in ("input_ids", "attention_mask")],
         [h.make_tensor_value_info("logits", T.FLOAT, ["batch", len(config["id2label"])])],
-        [nh.from_array(np.ascontiguousarray(stored[n]), n) for n in sorted(used)])
+        [nh.from_array(stored[n], n) for n in sorted(used)])
     model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)])
     model.ir_version = 8
     onnx.save(model, str(target))
