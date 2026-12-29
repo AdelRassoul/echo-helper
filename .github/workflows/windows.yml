@@ -2,8 +2,11 @@
 name: Windows installer
 on:
   push:
-    tags: ["v*"]
-    branches: [build-check]
+    branches: [main]
+    paths-ignore: ["**.md"]
+concurrency:
+  group: installer
+  cancel-in-progress: true
 permissions:
   contents: write
 jobs:
@@ -61,9 +64,10 @@ jobs:
         with:
           name: EchoSetup
           path: dist/EchoSetup.exe
-      - name: Publish
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish, when main.py has a new version number
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/EchoSetup.exe --latest --title "Echo $GITHUB_REF_NAME" --notes "المساعد المحلي لصدى على ويندوز. نزّل EchoSetup.exe وشغّله."
+        run: |
+          if gh release view "v$ECHO_VERSION" >/dev/null 2>&1; then echo "v$ECHO_VERSION is already published"; exit 0; fi
+          gh release create "v$ECHO_VERSION" dist/EchoSetup.exe --target "$GITHUB_SHA" --latest --title "Echo $ECHO_VERSION" --notes "المساعد المحلي لصدى على ويندوز. نزّل EchoSetup.exe وشغّله."
