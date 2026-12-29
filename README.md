@@ -2,14 +2,20 @@
 
 Runs on your own computer and keeps all Echo data in the `Echo` folder in your home directory.
 
-## Run
+## Install (Windows)
+
+Download [EchoSetup.exe](https://github.com/AdelRassoul/echo-helper/releases/latest/download/EchoSetup.exe) and run it. It needs no administrator and no Python, starts with Windows, and shows an icon near the clock. The program is not signed, so Windows may show a blue warning the first time: *More info*, then *Run anyway*.
+
+Removing it from Windows settings leaves the `Echo` folder with your work.
+
+## Run from the code
 
 ```
 pip install -r requirements.txt
 python main.py
 ```
 
-Leave the window open while you use Echo. Check: http://127.0.0.1:8731/health shows `"status":"ok"`.
+GitHub builds the installer (`installer/`, `.github/workflows/windows.yml`), installs it on a clean Windows, uses it, removes it, and publishes it when the version in `main.py` is new.
 
 ## Test
 
