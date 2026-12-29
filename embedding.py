@@ -99,7 +99,8 @@ def _file_info(url):
     return int(size), digest, headers.get("X-Repo-Commit") or "main"
 
 
-def _fetch(url, target, size, digest, base):
+def fetch(url, target, size, digest, progress):
+    """Downloads one file, continuing where an earlier try stopped, and checks every byte of it."""
     part = target.with_name(target.name + ".part")
     have = part.stat().st_size if part.exists() else 0
     if have > size:
@@ -114,8 +115,7 @@ def _fetch(url, target, size, digest, base):
                 while block := response.read(1024 * 1024):
                     f.write(block)
                     have += len(block)
-                    with _state_lock:
-                        _state["done"] = base + have
+                    progress(have)
     sha = hashlib.sha256()
     with open(part, "rb") as f:
         while block := f.read(1024 * 1024):
@@ -125,6 +125,11 @@ def _fetch(url, target, size, digest, base):
             part.unlink()  # complete but wrong: start again next time
         raise RuntimeError("The download is incomplete or damaged")
     os.replace(part, target)
+
+
+def _progress(done):
+    with _state_lock:
+        _state["done"] = done
 
 
 def _download(on_ready):
@@ -144,7 +149,7 @@ def _download(on_ready):
         for name, path in MODEL_FILES.items():
             size, digest = infos[name]
             if not (MODEL_DIR / name).exists():
-                _fetch(f"{MODEL_URL}/{commit}/{path}", MODEL_DIR / name, size, digest, base)
+                fetch(f"{MODEL_URL}/{commit}/{path}", MODEL_DIR / name, size, digest, lambda have, base=base: _progress(base + have))
             base += size
             with _state_lock:
                 _state["done"] = base

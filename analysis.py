@@ -68,7 +68,13 @@ class LabelsBody(BaseModel):
 
 @router.get("/models/classifier")
 def classifier_status():
-    return {"id": classifier.MODEL_ID, "state": "ready" if classifier.is_ready() else "missing"}
+    return classifier.status()
+
+
+@router.post("/models/classifier/download")
+def classifier_download():
+    classifier.start_download()
+    return classifier.status()
 
 
 @router.post("/writing/labels")

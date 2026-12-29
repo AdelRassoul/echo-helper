@@ -28,7 +28,7 @@ Standard Codes:
 
 ## 1. Health & System
 GET /health
-- Response (200): {"status": "ok", "version": "0.2.0", "schema_version": 7, "data_dir": "/home/user/Echo"}
+- Response (200): {"status": "ok", "version": "1.0.0", "schema_version": 7, "data_dir": "/home/user/Echo"}
 
 ---
 
@@ -278,7 +278,10 @@ POST /writing/echoes
 The classifier is the project's own: AraBERT fine-tuned for text type and genre. Its files go in Echo/models/echo-arabert.
 
 GET /models/classifier
-- Response (200): {"id": "echo-arabert", "state": "missing|ready"}
+- Response (200): {"id": "echo-arabert", "state": "missing|downloading|ready|failed", "downloaded_bytes": 0, "total_bytes": 276644343, "error": null}
+
+POST /models/classifier/download
+- Starts the download, or continues one that stopped. Same answer as above.
 
 POST /writing/labels
 - Request: {"user_id": 1, "node_id": 5, "paragraphs": ["string"]}

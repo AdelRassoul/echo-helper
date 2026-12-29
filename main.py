@@ -386,7 +386,7 @@ def health_check():
         conn.close()
         return {
             "status": "ok",
-            "version": "0.2.0",
+            "version": "1.0.0",
             "schema_version": schema_version,
             "data_dir": str(ECHO_DIR)
         } if fk_status == 1 else {"status": "error", "detail": "foreign keys disabled", "code": "validation_error"}
@@ -948,5 +948,5 @@ def delete_snapshot(node_id: int, snapshot_id: int):
         conn.close()
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8731)
+    import echo_app
+    echo_app.serve_here()

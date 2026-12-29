@@ -11,3 +11,7 @@ python-docx==1.2.0
 # only for the tests
 requests==2.34.2
 httpx==0.29.0
+
+# only for the Windows program
+pystray==0.19.5; sys_platform == "win32"
+Pillow; sys_platform == "win32"

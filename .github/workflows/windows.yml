@@ -1,0 +1,66 @@
+# Builds EchoSetup.exe, installs it on a clean Windows, checks that it works, then publishes it.
+name: Windows installer
+on:
+  push:
+    tags: ["v*"]
+    branches: [build-check]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt pyinstaller
+      - name: The helper's own tests
+        run: |
+          python test_library.py
+          python test_classifier.py
+      - name: Build the program
+        shell: bash
+        run: |
+          python -c "import echo_app; echo_app.picture(256).save('installer/echo.ico', sizes=[(16,16),(32,32),(48,48),(256,256)])"
+          pyinstaller --noconfirm installer/EchoHelper.spec
+          python -c "import re; print('ECHO_VERSION=' + re.search(r'\"version\": \"([\d.]+)\"', open('main.py', encoding='utf-8').read())[1])" >> "$GITHUB_ENV"
+      - name: Nothing is missing inside it
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\EchoHelper\EchoHelper.exe --self-test -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "self-test failed" }
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc installer\echo.iss
+          if ($LASTEXITCODE) { throw "installer failed" }
+      - name: Install it like a user would, and use it
+        shell: pwsh
+        run: |
+          Start-Process dist\EchoSetup.exe "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          python installer/check_installed.py
+      - name: Remove it, and the work stays
+        shell: pwsh
+        run: |
+          Start-Process "$env:LOCALAPPDATA\Programs\Echo\unins000.exe" "/VERYSILENT" -Wait
+          Start-Sleep 5
+          if (Get-Process EchoHelper -ErrorAction SilentlyContinue) { throw "still running" }
+          if (-not (Test-Path "$env:USERPROFILE\Echo\echo_local.db")) { throw "the writer's work was deleted" }
+          if (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name EchoHelper -ErrorAction SilentlyContinue) { throw "still starts with Windows" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EchoSetup
+          path: dist/EchoSetup.exe
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/EchoSetup.exe --latest --title "Echo $GITHUB_REF_NAME" --notes "المساعد المحلي لصدى على ويندوز. نزّل EchoSetup.exe وشغّله."
