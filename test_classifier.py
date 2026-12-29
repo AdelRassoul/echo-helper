@@ -1,4 +1,4 @@
-"""Text preparation, paragraph labels and project analysis. Uses a throwaway folder and
+"""Text preparation, paragraph labels, project analysis and saved AI results. Uses a throwaway folder and
 stand-in models, so it touches none of your data.
 
     python test_classifier.py
@@ -109,5 +109,26 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     nothing = http.get(f"/projects/{empty}/analysis").json()
     assert nothing["enough"] is False and nothing["types"] is None and nothing["topics"] == []
     print("✅ The project analysis counts honestly and says when there is too little text.")
+
+    def keep(kind="alternative_phrasing", status=200, **item):
+        r = http.post(f"/nodes/{node}/suggestions", json={"kind": kind, "about": "المحدد", "items": [{"body": "صيغة", **item}, {"body": "أخرى", **item}]})
+        assert r.status_code == status, r.text
+        return r.json()
+
+    first = keep()
+    keep("web_snippet", source_title="كتاب", source_url="https://ar.wikisource.org/wiki/1")
+    keep("web_snippet", 400)
+    keep("web_snippet", 400, source_title="x", source_url="javascript:1")
+    kept = http.get(f"/nodes/{node}/suggestions").json()["batches"]
+    assert [b["kind"] for b in kept] == ["web_snippet", "alternative_phrasing"] and [i["body"] for i in kept[1]["items"]] == ["صيغة", "أخرى"] and kept[1]["about"] == "المحدد"
+    assert http.put(f"/nodes/{node}/suggestions/{first['suggestion_ids'][0]}", json={"outcome": "accepted"}).status_code == 200
+    assert http.get(f"/nodes/{node}/suggestions").json()["batches"][1]["items"][0]["outcome"] == "accepted"
+    for method, path, body in [("GET", "", None), ("POST", "", {"kind": "inspire", "items": [{"body": "x"}]}), ("DELETE", "/" + first["batch"], None), ("PUT", f"/{first['suggestion_ids'][0]}", {"outcome": "pending"})]:
+        assert http.request(method, f"/nodes/{node}/suggestions{path}", json=body, headers={"X-Echo-User": str(other)}).status_code == 404
+    assert http.delete(f"/nodes/{node}/suggestions/{first['batch']}").status_code == 200
+    for _ in range(63):
+        keep("inspire")
+    assert len(http.get(f"/nodes/{node}/suggestions").json()["batches"]) == 60
+    print("✅ AI results are kept with their file, can be removed, and stay with their owner.")
 
 print("\n🎉 ALL CLASSIFIER TESTS PASSED")

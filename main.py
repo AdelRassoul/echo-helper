@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 import analysis
 import library
+import suggestions
 import transfer
 import writing
 from database import get_db_connection, ECHO_DIR
@@ -131,6 +132,7 @@ app.include_router(library.router)
 app.include_router(transfer.router)
 app.include_router(writing.router)
 app.include_router(analysis.router)
+app.include_router(suggestions.router)
 
 class UserCreate(BaseModel):
     cloud_user_id: Optional[int] = None

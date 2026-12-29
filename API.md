@@ -289,3 +289,19 @@ POST /writing/labels
 GET /projects/{project_id}/analysis
 - Response (200): {"files": 3, "passages": 50, "read": 40, "enough": true, "classifier": true, "types": [{"name", "score", "certainty"}] or null, "genres": [same] or null, "style": {"words", "words_per_sentence", "variety", "dialogue", "questions"}, "topics": ["string"], "close_books": {"books": [{"title", "paragraphs"}], "compared": 40}}
 - types and genres need at least 3 passages. Long projects are read as 40 passages spread evenly (read).
+
+---
+
+## 12. Saved AI results
+Each request's results are kept with the file (the last 60 requests), so an earlier one can be used again.
+
+POST /nodes/{node_id}/suggestions
+- Request: {"kind": "alternative_phrasing|continue|inspire|web_snippet|recommendation", "about": "string", "items": [{"body": "string", "source_title", "source_author", "source_url"}]}
+- web_snippet and recommendation need a source_title.
+- Response (200): {"batch": "string", "suggestion_ids": [1, 2]}
+
+GET /nodes/{node_id}/suggestions
+- Response (200): {"batches": [{"batch", "kind", "about", "created_at", "items": [{"suggestion_id", "body", "source_title", "source_author", "source_url", "outcome"}]}]}, newest first
+
+PUT /nodes/{node_id}/suggestions/{suggestion_id}: {"outcome": "accepted|dismissed|pending"}
+DELETE /nodes/{node_id}/suggestions/{batch}
