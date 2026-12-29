@@ -250,6 +250,14 @@ POST /import/{import_id}/apply
 - Response (200), library: {"kind": "library", "book_ids": [5], "added": 1, "skipped": 1}. Books already in the library are skipped.
 - Response (200), project: {"kind": "project", "project_id": 3, "added": 5}. Without target_project_id a new project is made. In an existing project, a name that is taken becomes "name (2)"; nothing is overwritten.
 
+POST /export/backup
+- Request: {"user_id": 1, "project_ids": [1], "book_ids": [1, 2]}
+- Response (200): one file holding a separate export for each project and one for the books, without their vectors. It is NOT encrypted: the browser encrypts it before it leaves the computer.
+
+POST /import/backup?user_id=1
+- Request: multipart/form-data with file (a decrypted backup)
+- Response (200): {"exported_at": "ISO8601Z", "items": [the same answers as POST /import]}. Apply or cancel each import_id on its own.
+
 DELETE /import/{import_id}
 - Forgets an import that was not applied. Leftovers are cleared after a day.
 

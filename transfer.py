@@ -57,6 +57,11 @@ def with_family(items, chosen):
     return keep
 
 
+def _write(z, build):
+    manifest = {"format": FORMAT, "version": FORMAT_VERSION, "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **build(z)}
+    z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+
+
 def _send(build, name):
     """Builds the zip in a temporary file and deletes it once it has been sent."""
     IMPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -64,9 +69,7 @@ def _send(build, name):
     os.close(handle)
     try:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-            manifest = build(z)
-            manifest = {"format": FORMAT, "version": FORMAT_VERSION, "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **manifest}
-            z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+            _write(z, build)
     except BaseException:
         os.unlink(path)
         raise
@@ -81,41 +84,46 @@ class LibraryExport(BaseModel):
     book_ids: Optional[List[int]] = None
 
 
+def _library_parts(conn, user_id, book_ids, with_vectors=True):
+    """(the titles, what writes them into a zip)"""
+    rows = {r["lib_book_id"]: r for r in conn.execute("SELECT * FROM library_book WHERE user_id = ? ORDER BY lib_book_id", (user_id,)).fetchall()}
+    chosen = list(rows) if book_ids is None else list(dict.fromkeys(book_ids))
+    if not chosen:
+        fail(400, "nothing_selected", "Choose at least one book")
+    if any(i not in rows for i in chosen):
+        fail(404, "not_found", "Book not found")
+
+    def build(z):
+        books = []
+        for n, book_id in enumerate(chosen, 1):
+            b = rows[book_id]
+            passages = conn.execute("SELECT * FROM library_chunk WHERE lib_book_id = ? ORDER BY position", (book_id,)).fetchall()
+            item = {"key": n, "title": b["title"], "author": b["author"], "kind": b["kind"], "sha256": b["sha256"], "size_bytes": b["size_bytes"],
+                    "n_words": b["n_words"], "file": f"books/{n}.{b['kind']}", "passage_count": len(passages), "vectors": None}
+            z.write(b["file_path"], item["file"])
+            if passages:
+                item["passages"] = f"books/{n}.passages.json"
+                z.writestr(item["passages"], json.dumps([[p["chapter"], p["text"]] for p in passages], ensure_ascii=False))
+                # Travelling with the vectors means the other computer has nothing to compute.
+                if with_vectors and all(p["vector_ref"] == embedding.MODEL_ID for p in passages):
+                    found = vectors.get([p["lib_chunk_id"] for p in passages])
+                    if len(found) == len(passages):
+                        import numpy as np
+                        data = np.array([found[p["lib_chunk_id"]] for p in passages], dtype="<f4").tobytes()
+                        item["vectors"] = {"file": f"books/{n}.f32", "model": embedding.MODEL_ID, "dim": embedding.DIM}
+                        z.writestr(item["vectors"]["file"], data)
+            books.append(item)
+        return {"kind": "library", "books": books}
+
+    return [rows[i]["title"] for i in chosen], build
+
+
 @router.post("/export/library")
 def export_library(body: LibraryExport):
     conn = get_db_connection()
     try:
-        rows = {r["lib_book_id"]: r for r in conn.execute("SELECT * FROM library_book WHERE user_id = ? ORDER BY lib_book_id", (body.user_id,)).fetchall()}
-        chosen = list(rows) if body.book_ids is None else list(dict.fromkeys(body.book_ids))
-        if not chosen:
-            fail(400, "nothing_selected", "Choose at least one book")
-        if any(i not in rows for i in chosen):
-            fail(404, "not_found", "Book not found")
-
-        def build(z):
-            books = []
-            for n, book_id in enumerate(chosen, 1):
-                b = rows[book_id]
-                passages = conn.execute("SELECT * FROM library_chunk WHERE lib_book_id = ? ORDER BY position", (book_id,)).fetchall()
-                item = {"key": n, "title": b["title"], "author": b["author"], "kind": b["kind"], "sha256": b["sha256"], "size_bytes": b["size_bytes"],
-                        "n_words": b["n_words"], "file": f"books/{n}.{b['kind']}", "passage_count": len(passages), "vectors": None}
-                z.write(b["file_path"], item["file"])
-                if passages:
-                    item["passages"] = f"books/{n}.passages.json"
-                    z.writestr(item["passages"], json.dumps([[p["chapter"], p["text"]] for p in passages], ensure_ascii=False))
-                    # Travelling with the vectors means the other computer has nothing to compute.
-                    if all(p["vector_ref"] == embedding.MODEL_ID for p in passages):
-                        found = vectors.get([p["lib_chunk_id"] for p in passages])
-                        if len(found) == len(passages):
-                            import numpy as np
-                            data = np.array([found[p["lib_chunk_id"]] for p in passages], dtype="<f4").tobytes()
-                            item["vectors"] = {"file": f"books/{n}.f32", "model": embedding.MODEL_ID, "dim": embedding.DIM}
-                            z.writestr(item["vectors"]["file"], data)
-                books.append(item)
-            return {"kind": "library", "books": books}
-
-        name = rows[chosen[0]]["title"] if len(chosen) == 1 else f"مكتبة صدى {len(chosen)}"
-        return _send(build, name)
+        titles, build = _library_parts(conn, body.user_id, body.book_ids)
+        return _send(build, titles[0] if len(titles) == 1 else f"مكتبة صدى {len(titles)}")
     finally:
         conn.close()
 
@@ -125,36 +133,82 @@ class ProjectExport(BaseModel):
     include_snapshots: bool = True
 
 
+def _project_parts(conn, project_id, node_ids=None, include_snapshots=True):
+    project = conn.execute("SELECT * FROM project WHERE project_id = ?", (project_id,)).fetchone()
+    if not project:
+        fail(404, "not_found", "Project not found")
+    nodes = conn.execute("SELECT * FROM node WHERE project_id = ? ORDER BY position, node_id", (project_id,)).fetchall()
+    if node_ids == []:
+        fail(400, "nothing_selected", "Choose at least one file")
+    keep = with_family({n["node_id"]: n["parent_id"] for n in nodes}, node_ids)
+
+    def build(z):
+        out = []
+        for n in nodes:
+            if n["node_id"] not in keep:
+                continue
+            item = {"key": n["node_id"], "parent": n["parent_id"], "kind": n["kind"], "name": n["name"], "content": n["content"], "url": n["url"],
+                    "created_at": n["created_at"], "file": None, "snapshots": []}
+            if n["file_path"] and os.path.exists(n["file_path"]):
+                item["file"] = f"files/{n['node_id']}.{n['kind']}"
+                z.write(n["file_path"], item["file"])
+            if include_snapshots:
+                item["snapshots"] = [dict(s) for s in conn.execute(
+                    "SELECT label, content, origin, created_at FROM snapshot WHERE node_id = ? ORDER BY created_at, snapshot_id", (n["node_id"],))]
+            out.append(item)
+        return {"kind": "project", "project": {"title": project["title"], "quote": project["quote"]}, "nodes": out}
+
+    return project["title"], build
+
+
 @router.post("/export/project/{project_id}")
 def export_project(project_id: int, body: ProjectExport):
     conn = get_db_connection()
     try:
-        project = conn.execute("SELECT * FROM project WHERE project_id = ?", (project_id,)).fetchone()
-        if not project:
-            fail(404, "not_found", "Project not found")
-        nodes = conn.execute("SELECT * FROM node WHERE project_id = ? ORDER BY position, node_id", (project_id,)).fetchall()
-        if body.node_ids == []:
-            fail(400, "nothing_selected", "Choose at least one file")
-        keep = with_family({n["node_id"]: n["parent_id"] for n in nodes}, body.node_ids)
-
-        def build(z):
-            out = []
-            for n in nodes:
-                if n["node_id"] not in keep:
-                    continue
-                item = {"key": n["node_id"], "parent": n["parent_id"], "kind": n["kind"], "name": n["name"], "content": n["content"], "url": n["url"],
-                        "created_at": n["created_at"], "file": None, "snapshots": []}
-                if n["file_path"] and os.path.exists(n["file_path"]):
-                    item["file"] = f"files/{n['node_id']}.{n['kind']}"
-                    z.write(n["file_path"], item["file"])
-                if body.include_snapshots:
-                    item["snapshots"] = [dict(s) for s in conn.execute(
-                        "SELECT label, content, origin, created_at FROM snapshot WHERE node_id = ? ORDER BY created_at, snapshot_id", (n["node_id"],))]
-                out.append(item)
-            return {"kind": "project", "project": {"title": project["title"], "quote": project["quote"]}, "nodes": out}
-
-        return _send(build, project["title"])
+        title, build = _project_parts(conn, project_id, body.node_ids, body.include_snapshots)
+        return _send(build, title)
     finally:
+        conn.close()
+
+
+# ---------- backup: several exports in one file ----------
+# The browser encrypts this file before it leaves the computer. Nothing here is encrypted yet.
+
+class BackupExport(BaseModel):
+    user_id: int
+    project_ids: List[int]
+    book_ids: List[int]
+
+
+@router.post("/export/backup")
+def export_backup(body: BackupExport):
+    conn = get_db_connection()
+    try:
+        # One moment in time: what is saved while this runs belongs to the next backup.
+        conn.execute("BEGIN")
+        mine = {r["project_id"] for r in conn.execute("SELECT project_id FROM project WHERE user_id = ?", (body.user_id,))}
+        if any(i not in mine for i in body.project_ids):
+            fail(404, "not_found", "Project not found")
+        if not body.project_ids and not body.book_ids:
+            fail(400, "nothing_selected", "Choose something to back up")
+        parts = [("project", *_project_parts(conn, i)) for i in dict.fromkeys(body.project_ids)]
+        if body.book_ids:
+            # Without the vectors, which are larger than the books and can be computed again.
+            titles, build = _library_parts(conn, body.user_id, body.book_ids, with_vectors=False)
+            parts.append(("library", "المكتبة", build))
+
+        def build_all(z):
+            items = []
+            for n, (kind, title, build) in enumerate(parts, 1):
+                name = f"items/{n}.echo"
+                with z.open(zipfile.ZipInfo(name), "w", force_zip64=True) as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as inner:
+                    _write(inner, build)
+                items.append({"key": n, "kind": kind, "title": title, "file": name})
+            return {"kind": "backup", "items": items}
+
+        return _send(build_all, "نسخة احتياطية")
+    finally:
+        conn.rollback()
         conn.close()
 
 
@@ -200,6 +254,8 @@ def _manifest(z):
         bad()
     if not isinstance(m.get("version"), int) or m["version"] > FORMAT_VERSION:
         fail(400, "export_too_new", "This file was made by a newer version of Echo")
+    if m.get("kind") == "backup":
+        fail(400, "is_backup", "This is a whole backup, restore it from the settings")
     items = m.get("books") if m.get("kind") == "library" else m.get("nodes") if m.get("kind") == "project" else None
     if not isinstance(items, list) or not all(isinstance(i, dict) and type(i.get("key")) is int for i in items) or len({i["key"] for i in items}) != len(items):
         bad()
@@ -239,6 +295,30 @@ def clean_old_imports():
                 f.unlink(missing_ok=True)
 
 
+def _look_inside(import_id, user_id):
+    path = IMPORTS_DIR / f"{import_id}.echo"
+    with _open(path) as z:
+        m = _manifest(z)
+        sizes = {i.filename: i.file_size for i in z.infolist()}
+    out = {"import_id": import_id, "kind": m["kind"], "exported_at": m.get("exported_at")}
+    if m["kind"] == "library":
+        conn = get_db_connection()
+        try:
+            have = {r["sha256"] for r in conn.execute("SELECT sha256 FROM library_book WHERE user_id = ?", (user_id,))}
+        finally:
+            conn.close()
+        out["books"] = [{
+            "key": b["key"], "title": _text(b.get("title"), 200, "كتاب"), "author": _text(b.get("author"), 200), "kind": b["kind"],
+            "size_bytes": sizes.get(b.get("file"), 0), "passage_count": b.get("passage_count") or 0, "ready_for_search": bool(b.get("vectors")),
+            "already_in_library": b.get("sha256") in have
+        } for b in m["books"]]
+    else:
+        out["project"] = {"title": _text(m["project"].get("title"), 120, "مشروع"), "quote": _text(m["project"].get("quote"), 120)}
+        out["nodes"] = [{"key": n["key"], "parent": n.get("parent"), "kind": n["kind"], "name": n["name"].strip()[:120],
+                         "snapshot_count": len(n.get("snapshots") or [])} for n in m["nodes"]]
+    return out
+
+
 @router.post("/import")
 def inspect_import(user_id: int, file: UploadFile = File(...)):
     clean_old_imports()
@@ -246,29 +326,44 @@ def inspect_import(user_id: int, file: UploadFile = File(...)):
     path = IMPORTS_DIR / f"{import_id}.echo"
     library.save_upload(file, path, MAX_IMPORT_BYTES)
     try:
-        with _open(path) as z:
-            m = _manifest(z)
-            sizes = {i.filename: i.file_size for i in z.infolist()}
-        out = {"import_id": import_id, "kind": m["kind"], "exported_at": m.get("exported_at")}
-        if m["kind"] == "library":
-            conn = get_db_connection()
-            try:
-                have = {r["sha256"] for r in conn.execute("SELECT sha256 FROM library_book WHERE user_id = ?", (user_id,))}
-            finally:
-                conn.close()
-            out["books"] = [{
-                "key": b["key"], "title": _text(b.get("title"), 200, "كتاب"), "author": _text(b.get("author"), 200), "kind": b["kind"],
-                "size_bytes": sizes.get(b.get("file"), 0), "passage_count": b.get("passage_count") or 0, "ready_for_search": bool(b.get("vectors")),
-                "already_in_library": b.get("sha256") in have
-            } for b in m["books"]]
-        else:
-            out["project"] = {"title": _text(m["project"].get("title"), 120, "مشروع"), "quote": _text(m["project"].get("quote"), 120)}
-            out["nodes"] = [{"key": n["key"], "parent": n.get("parent"), "kind": n["kind"], "name": n["name"].strip()[:120],
-                             "snapshot_count": len(n.get("snapshots") or [])} for n in m["nodes"]]
-        return out
+        return _look_inside(import_id, user_id)
     except BaseException:
         path.unlink(missing_ok=True)
         raise
+
+
+@router.post("/import/backup")
+def inspect_backup(user_id: int, file: UploadFile = File(...)):
+    """Opens a backup into separate imports, so each part can be brought in, or partly, or not at all."""
+    clean_old_imports()
+    path = IMPORTS_DIR / f"{uuid.uuid4().hex}.backup"
+    library.save_upload(file, path, MAX_IMPORT_BYTES)
+    made = []
+    try:
+        with _open(path) as z:
+            try:
+                m = json.loads(_read(z, "manifest.json", MAX_MANIFEST_BYTES))
+            except ValueError:
+                bad()
+            items = m.get("items") if isinstance(m, dict) and m.get("format") == FORMAT and m.get("kind") == "backup" else None
+            if not isinstance(items, list) or not items or len(items) > 1000 or not all(isinstance(i, dict) for i in items):
+                bad()
+            if not isinstance(m.get("version"), int) or m["version"] > FORMAT_VERSION:
+                fail(400, "export_too_new", "This file was made by a newer version of Echo")
+            out = []
+            for item in items:
+                import_id = uuid.uuid4().hex
+                part = IMPORTS_DIR / f"{import_id}.echo"
+                made.append(part)
+                part.write_bytes(_read(z, item.get("file"), MAX_IMPORT_BYTES))
+                out.append(_look_inside(import_id, user_id))
+            return {"exported_at": m.get("exported_at"), "items": out}
+    except BaseException:
+        for part in made:
+            part.unlink(missing_ok=True)
+        raise
+    finally:
+        path.unlink(missing_ok=True)
 
 
 class ImportApply(BaseModel):

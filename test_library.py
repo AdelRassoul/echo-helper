@@ -27,6 +27,7 @@ import embedding
 import extract
 import library
 import main
+import transfer
 import vectors
 import writing
 
@@ -217,6 +218,37 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     copies = [n for n in nodes if n["name"] == "صورة"]
     assert len(copies) == 2 and all(http.get(f"/nodes/{n['node_id']}/file").content == png for n in copies)
     ok("Importing into an existing project keeps both versions.")
+
+    # ---- a whole backup ----
+    mine = [p["project_id"] for p in http.get(f"/projects?user_id={user}").json()["projects"]]
+    books = [b["book_id"] for b in http.get(f"/library?user_id={user}").json()["books"]]
+    whole = http.post("/export/backup", json={"user_id": user, "project_ids": mine, "book_ids": books})
+    assert whole.status_code == 200 and http.post("/import", params={"user_id": user}, files={"file": ("a.echo", whole.content)}).json()["code"] == "is_backup"
+    opened = http.post("/import/backup", params={"user_id": other}, files={"file": ("a", whole.content)}, headers={"X-Echo-User": str(other)}).json()["items"]
+    assert [i["kind"] for i in opened] == ["project"] * len(mine) + ["library"] and len(opened[-1]["books"]) == len(books)
+    for item in opened:
+        done = http.post(f"/import/{item['import_id']}/apply", json={"user_id": other}, headers={"X-Echo-User": str(other)})
+        assert done.status_code == 200, done.text
+    theirs = http.get(f"/projects?user_id={other}", headers={"X-Echo-User": str(other)}).json()["projects"]
+    def contents(who):
+        db = library.get_db_connection()
+        try:
+            return sorted((r["title"], r["name"], r["kind"], r["content"] or "", r["n"]) for r in db.execute(
+                """SELECT p.title, n.name, n.kind, n.content, (SELECT COUNT(*) FROM snapshot s WHERE s.node_id = n.node_id) AS n
+                   FROM node n JOIN project p USING (project_id) WHERE p.user_id = ?""", (who,)))
+        finally:
+            db.close()
+    assert len(theirs) == len(mine) and contents(user) == contents(other) and len(contents(user)) > 3
+    assert http.post("/export/backup", json={"user_id": other, "project_ids": mine, "book_ids": []}).status_code == 404
+    assert http.post("/export/backup", json={"user_id": user, "project_ids": [], "book_ids": []}).json()["code"] == "nothing_selected"
+    assert http.post("/import/backup", params={"user_id": user}, files={"file": ("a", b"nonsense")}).json()["code"] == "invalid_export"
+    assert not list(transfer.IMPORTS_DIR.iterdir())
+    for p in theirs:
+        http.delete(f"/projects/{p['project_id']}", headers={"X-Echo-User": str(other)})
+    for b in http.get(f"/library?user_id={other}", headers={"X-Echo-User": str(other)}).json()["books"]:
+        library._queue.join()
+        http.delete(f"/library/{b['book_id']}", headers={"X-Echo-User": str(other)})
+    ok("A whole backup restores every project, file, snapshot and book into an empty account.")
 
     # ---- hostile or damaged files ----
     def forged(manifest, **files):
