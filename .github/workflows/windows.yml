@@ -44,7 +44,10 @@ jobs:
       - name: Install it like a user would, and use it
         shell: pwsh
         run: |
-          Start-Process dist\EchoSetup.exe "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          # WaitForExit waits for the installer alone; -Wait would also wait for the helper it starts.
+          $p = Start-Process dist\EchoSetup.exe "/VERYSILENT /SUPPRESSMSGBOXES" -PassThru
+          if (-not $p.WaitForExit(300000)) { throw "the installer did not finish" }
+          if ($p.ExitCode) { throw "the installer failed: $($p.ExitCode)" }
           python installer/check_installed.py
       - name: Remove it, and the work stays
         shell: pwsh
