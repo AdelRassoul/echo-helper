@@ -1,0 +1,24 @@
+# Counts Arabic words and what follows them, and keeps the counts in language/ar.db.
+name: Arabic language data
+on:
+  push:
+    branches: [main]
+    paths: ["tools/build_language.py"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install pyarrow
+      - run: python -u tools/build_language.py language/ar.db
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f language/ar.db
+          git commit -m "Arabic language data" && git pull --rebase origin main && git push
