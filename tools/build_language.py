@@ -20,6 +20,7 @@ from arabic import fold, normalize
 
 TOKENS = int(os.getenv("TOKENS", "25000000"))   # from each source
 SOURCES = {"speech": 0.4, "books": 0.35, "facts": 0.25}
+PHRASES = {"speech": 0.45, "books": 0.5, "facts": 0.05}   # an encyclopedia's phrases are not a story's
 KEEP_WORDS, NEXT, NEXT_TWO = 120000, 12, 5
 PART = re.compile(r"[^\u0621-\u063a\u0641-\u064a\s]+")
 ONE = re.compile(r"[\u0621-\u063a\u0641-\u064a]+")
@@ -79,14 +80,15 @@ def count(lines):
 
 def main(out):
     makers = {"speech": subtitles(), "books": wikimedia("wikimedia/wikisource", "20231201.ar"), "facts": wikimedia("wikimedia/wikipedia", "20231101.ar")}
-    ones, twos, threes, where = Counter(), Counter(), Counter(), Counter()
+    ones, twos, threes, where, bases = Counter(), Counter(), Counter(), Counter(), Counter()
     for name, lines in makers.items():
         one, two, three, seen = count(lines)
         print(name, f"{seen:,} words, {len(one):,} different, {len(two):,} pairs", flush=True)
         if seen < TOKENS / 20:
             raise SystemExit(f"{name}: too little text")
-        weight = SOURCES[name] * 1e8 / seen     # per hundred million, so a long source does not win by length
-        for total, part, least in ((ones, one, 3), (twos, two, 3), (threes, three, 3)):
+        # Per hundred million words, so a long source does not win by length.
+        for total, part, least, share in ((ones, one, 3, SOURCES), (bases, one, 1, PHRASES), (twos, two, 3, PHRASES), (threes, three, 3, PHRASES)):
+            weight = share[name] * 1e8 / seen
             for k, n in part.items():
                 if n >= least:
                     total[k] += n * weight
@@ -104,9 +106,10 @@ def main(out):
             # انا beside a more common أنا is a missing hamza, however often it is typed.
             full = next((x for _, x in same[:i] if len(x) == len(w) and x != w and all(a == b or (b == "ا" and a in "أإآ") for a, b in zip(x, w))), None)
             right[w] = full or (w if n >= same[0][0] * 0.2 else same[0][1])
-    words = Counter()
+    words, base = Counter(), Counter()
     for w, r in right.items():
         words[r] += ones[w]
+        base[r] += bases[w]
     words = dict(words.most_common(KEEP_WORDS))
     ids = {w: i for i, w in enumerate(words)}
 
@@ -126,10 +129,10 @@ def main(out):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     db = sqlite3.connect(out)
     db.executescript("""PRAGMA page_size = 4096;
-        CREATE TABLE word (id INTEGER PRIMARY KEY, key TEXT NOT NULL, word TEXT NOT NULL, n INTEGER NOT NULL);
+        CREATE TABLE word (id INTEGER PRIMARY KEY, key TEXT NOT NULL, word TEXT NOT NULL, n INTEGER NOT NULL, base INTEGER NOT NULL);   -- base: what the pairs are a share of
         CREATE TABLE next (a INTEGER, b INTEGER, n INTEGER, PRIMARY KEY (a, b)) WITHOUT ROWID;
         CREATE TABLE next_two (a INTEGER, b INTEGER, c INTEGER, n INTEGER, PRIMARY KEY (a, b, c)) WITHOUT ROWID;""")
-    db.executemany("INSERT INTO word VALUES (?, ?, ?, ?)", ((ids[w], fold(w), w, max(1, round(n))) for w, n in words.items()))
+    db.executemany("INSERT INTO word VALUES (?, ?, ?, ?, ?)", ((ids[w], fold(w), w, max(1, round(n)), max(1, round(base[w]))) for w, n in words.items()))
     db.executemany("INSERT INTO next VALUES (?, ?, ?)", best(twos, NEXT, 12))
     db.executemany("INSERT INTO next_two VALUES (?, ?, ?, ?)", best(threes, NEXT_TWO, 14))
     db.execute("CREATE INDEX word_key ON word (key)")
