@@ -100,8 +100,10 @@ def main(out):
     right = {}
     for same in groups.values():
         same.sort(reverse=True)
-        for n, w in same:
-            right[w] = w if n >= same[0][0] * 0.15 else same[0][1]
+        for i, (n, w) in enumerate(same):
+            # انا beside a more common أنا is a missing hamza, however often it is typed.
+            full = next((x for _, x in same[:i] if len(x) == len(w) and x != w and all(a == b or (b == "ا" and a in "أإآ") for a, b in zip(x, w))), None)
+            right[w] = full or (w if n >= same[0][0] * 0.2 else same[0][1])
     words = Counter()
     for w, r in right.items():
         words[r] += ones[w]
