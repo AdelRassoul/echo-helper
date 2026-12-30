@@ -1,9 +1,11 @@
 """The installer run quietly over a helper that is working: the new one takes its place."""
+import sys
 import time
 from pathlib import Path
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import update
 
 API = "http://127.0.0.1:8731"

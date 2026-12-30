@@ -31,7 +31,7 @@ jobs:
         run: |
           python -c "import echo_app; echo_app.picture(256).save('installer/echo.ico', sizes=[(16,16),(32,32),(48,48),(256,256)])"
           pyinstaller --noconfirm installer/EchoHelper.spec
-          python -c "import update; print('ECHO_VERSION=' + update.VERSION)" >> "$GITHUB_ENV"
+          python -c "import re; print('ECHO_VERSION=' + re.search(r'VERSION = \"([\d.]+)\"', open('update.py', encoding='utf-8').read())[1])" >> "$GITHUB_ENV"
       - name: Nothing is missing inside it
         shell: pwsh
         run: |
