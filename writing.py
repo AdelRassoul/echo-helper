@@ -9,6 +9,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 import embedding
+import language
 import mywriting
 from arabic import fold as key, normalize
 from database import get_db_connection
@@ -17,6 +18,7 @@ from library import fail
 router = APIRouter()
 
 WORD = re.compile(r"[\u0621-\u063a\u0641-\u064a\u0671-\u06d3]+")
+SHOWN, OWN_PLACES = 7, 3
 PROJECT_WEIGHT = 50     # a name from this project beats a common word from the library
 ECHO_SIMILARITY = 0.70  # bge-m3 gives unrelated texts about 0.35, and rarely above 0.51
 ECHO_LEAD = 0.20        # and it must stand out from the writer's other paragraphs
@@ -99,18 +101,30 @@ def _library_vocabulary(user_id, signature):
     return have or (None, Vocabulary([]))
 
 
+def blend(usual, own, index):
+    """The language first, then what this writer uses. Their words always keep some of the places."""
+    own = [w for w in own if w not in usual]
+    usual = usual[:SHOWN - min(len(own), OWN_PLACES)]
+    items = [{"text": w, "source": "language"} for w in usual]
+    items += [{"text": w, "source": "project" if w in index.project.counts else "library"} for w in own[:SHOWN - len(usual)]]
+    return {"items": items, "words": [i["text"] for i in items][:3]}   # "words" is what versions of the site before 1.1 read
+
+
 class SuggestBody(BaseModel):
     user_id: int
     project_id: int
     prefix: str = Field(default="", max_length=60)
     previous: str = Field(default="", max_length=60)
+    before: str = Field(default="", max_length=150)   # the two words before
 
 
 @router.post("/writing/suggest")
 def suggest(body: SuggestBody):
-    prefix, previous = "".join(words(body.prefix)), "".join(words(body.previous))
+    prefix = "".join(words(body.prefix))
+    before = (words(body.before) or words(body.previous))[-2:]
+    previous = before[-1] if before else ""
     if len(prefix) < 2 and (prefix or not previous):
-        return {"words": []}
+        return {"words": [], "items": []}
     conn = get_db_connection()
     try:
         project = conn.execute("SELECT updated_at FROM project WHERE project_id = ? AND user_id = ?", (body.project_id, body.user_id)).fetchone()
@@ -125,7 +139,8 @@ def suggest(body: SuggestBody):
             cached = (signature, Index(library, Vocabulary(texts)))
             _indexes.clear()  # only the open project is worth keeping
             _indexes[(body.user_id, body.project_id)] = cached
-        return {"words": cached[1].suggest(prefix, previous)}
+        index = cached[1]
+        return blend(language.suggest(prefix, before), index.suggest(prefix, previous, SHOWN), index)
     finally:
         conn.close()
 

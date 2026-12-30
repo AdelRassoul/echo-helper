@@ -42,3 +42,6 @@ It was chosen by running `python compare_models.py`: 40 Arabic passages and 40 s
 The set is small and was written for this project, so it compares the models with each other; it is not a general score.
 
 The endpoints are described in `API.md`. When the database format changes, a dated backup (`echo_local.v2.….bak.db`) is saved in the `Echo` folder first.
+
+## Language data
+`language/ar.db` (12 MB) holds counts of Arabic words and of which words follow which, made by `tools/build_language.py` on GitHub from Arabic Wikipedia and Wikisource (CC BY-SA 4.0, through Hugging Face's `wikimedia` datasets) and film subtitles ([OPUS OpenSubtitles](https://opus.nlpl.eu/)). It holds no sentences from them.

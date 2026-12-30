@@ -10,6 +10,7 @@ import tempfile
 sys.dont_write_bytecode = True
 os.environ["ECHO_DATA_DIR"] = tempfile.mkdtemp(prefix="echo-test-")
 
+import hashlib
 import io
 import json
 import re
@@ -289,6 +290,8 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     def suggest(prefix="", previous="", who=user):
         return http.post("/writing/suggest", json={"user_id": who, "project_id": book, "prefix": prefix, "previous": previous})
 
+    import language
+    language.is_ready = lambda: False        # first the writer's own words alone
     suggest("شه")
     for _ in range(100):
         if user not in writing._building:
@@ -298,7 +301,50 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert "المدينة" in suggest("المد").json()["words"] and "الأبنية" in suggest("الابن").json()["words"]
     assert suggest("", "الليل").json()["words"] == ["طويل"]
     assert suggest("ش").json()["words"] == [] and suggest("شهريار").json()["words"] == [] and suggest("شه", who=other).status_code == 404
-    ok("Suggestions come from the project first, then the library, and never offer half-typed words.")
+    ok("The writer's own words: the project first, then the library, and never a half-typed word.")
+
+    language.is_ready = language.FILE.exists
+    def offered(prefix="", before=""):
+        r = http.post("/writing/suggest", json={"user_id": user, "project_id": book, "prefix": prefix, "before": before})
+        assert r.status_code == 200, r.text
+        return [(i["text"], i["source"]) for i in r.json()["items"]]
+    everyday = offered("المد")
+    assert len(everyday) == 7 and everyday[0] == ("المدينة", "language") and len({w for w, _ in everyday}) == 7
+    assert offered("شه")[-1] == ("شهريار", "project") and offered("شه")[0][1] == "language"
+    assert offered("ال", "في آخر")[0] == ("الليل", "language") and offered("", "على الرغم")[0][0].startswith("من")
+    assert offered("ان")[0][0][0] in "أإ" and all(w not in ("انا", "انت", "انها") for w, _ in offered("ان"))
+    assert offered("ظظظظ") == [] and offered("", "ظظظظ") == [] and offered("%_'") == []
+    assert suggest("المد").json()["words"] == [w for w, _ in everyday[:3]]
+    ok("The language comes first, fitted to the words before, and the writer's own words follow.")
+
+    # ---- updating ----
+    import json as js
+    import update
+    release = {"tag_name": "v9.0.0", "assets": [{"name": "EchoSetup.exe", "size": 3, "digest": "sha256:" + hashlib.sha256(b"new").hexdigest(), "browser_download_url": update.OURS + "v9.0.0/EchoSetup.exe"}]}
+    opened, ran, body = [], [], [b"new"]
+    def web(request, timeout=0):
+        opened.append(request.full_url)
+        r = io.BytesIO(js.dumps(release).encode() if request.full_url == update.LATEST else body[0])
+        r.status = 200
+        return r
+    real, update.urllib.request.urlopen, install, update.install = update.urllib.request.urlopen, web, update.install, lambda p: ran.append(p.read_bytes())
+    try:
+        assert http.post("/update").json()["code"] == "cannot_update"
+        update._run()
+        assert ran == [b"new"] and update._state["state"] == "installing"
+        body[0] = b"bad"
+        os.remove(next(iter(Path(tempfile.gettempdir()).glob("EchoSetup-v9.0.0.exe"))))
+        update._run()
+        assert len(ran) == 1 and update._state["state"] == "failed"
+        release["assets"][0]["browser_download_url"] = "https://evil.example/EchoSetup.exe"
+        update._run()
+        release["tag_name"] = "v" + update.VERSION
+        release["assets"][0]["browser_download_url"] = update.OURS + "x"
+        update._run()
+        assert len(ran) == 1 and update._state["state"] == "current" and not any("evil" in u for u in opened)
+    finally:
+        update.urllib.request.urlopen, update.install = real, install
+    ok("An update runs only when it is newer, ours, and exactly what was published.")
 
     second = file("ثان", "سطر قصير\n" + CITY)
     unlike = "وصفة العدس بالكمون والبصل المقلي على نار هادئة لمدة ساعة كاملة"

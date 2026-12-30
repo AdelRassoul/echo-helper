@@ -263,8 +263,15 @@ DELETE /import/{import_id}
 
 ## 10. Help while writing
 POST /writing/suggest
-- Request: {"user_id": 1, "project_id": 1, "prefix": "string (the letters typed so far)", "previous": "string (the word before)"}
-- Response (200): {"words": ["string"]}, at most 3. With an empty prefix they are guesses for the next word. Words come from this project first, then the library. Matching ignores hamza, taa marbuta and vowel marks. The first answers after the library changes may be based on the project alone.
+- Request: {"user_id": 1, "project_id": 1, "prefix": "string (the letters typed so far)", "before": "string (the one or two words before, in the same sentence)"}
+- Response (200): {"items": [{"text": "string", "source": "language|project|library"}], "words": ["string"]}, at most 7 items. A text may be a phrase of two or three words. With an empty prefix they are guesses for what comes next, and only when one is likely.
+- The language comes first, ranked by how well each word fits the words before it; the writer's own words follow and always keep up to 3 places. Matching ignores hamza, taa marbuta and vowel marks.
+- "words" (3 at most) and the request's "previous" remain for versions of the site before helper 1.1.
+
+GET /update
+- Response (200): {"state": "idle|downloading|installing|current|failed", "done": 0, "total": 0, "version": "1.1.0"}
+POST /update
+- Installed Windows program only (health says can_update); otherwise 409 cannot_update. Downloads the published installer, checks its sha256, and runs it quietly. The helper stops for a few seconds and comes back by itself.
 
 POST /writing/echoes
 - Request: {"user_id": 1, "node_id": 1, "paragraphs": ["string"]} (the open file's current paragraphs)

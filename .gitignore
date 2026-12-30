@@ -8,3 +8,4 @@ uploads/
 build/
 dist/
 *.ico
+!language/ar.db

@@ -90,6 +90,8 @@ def self_test():
     assert vectors.search(1, v, 1)[0][0] == 1
     etree.fromstring("<a/>"), Document(), tokenizers.Tokenizer, pypdf.PdfReader, picture()
     assert "CPUExecutionProvider" in onnxruntime.get_available_providers()
+    import language
+    assert "المدينة" in language.suggest("المد", [])
     print("self-test passed")
 
 
