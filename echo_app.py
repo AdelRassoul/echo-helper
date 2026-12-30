@@ -92,6 +92,8 @@ def self_test():
     assert "CPUExecutionProvider" in onnxruntime.get_available_providers()
     import language
     assert "المدينة" in language.suggest("المد", [])
+    import spelling
+    assert spelling.corrections("المدينه")[0] == "المدينة" and spelling.is_right("المدينة") and not spelling.is_right("لاكن")
     print("self-test passed")
 
 

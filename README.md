@@ -45,3 +45,6 @@ The endpoints are described in `API.md`. When the database format changes, a dat
 
 ## Language data
 `language/ar.db` (12 MB) holds counts of Arabic words and of which words follow which, made by `tools/build_language.py` on GitHub from Arabic Wikipedia and Wikisource (CC BY-SA 4.0, through Hugging Face's `wikimedia` datasets) and film subtitles ([OPUS OpenSubtitles](https://opus.nlpl.eu/)). It holds no sentences from them.
+
+## Spelling
+`language/ar.aff` and `language/spelling.db` are the Arabic dictionary of the [Ayaspell project](http://ayaspell.sourceforge.net/), taken from [LibreOffice's copy](https://github.com/LibreOffice/dictionaries/tree/master/ar) and stored for lookup on disk by `tools/build_spelling.py`. The rules are read by [spylls](https://github.com/zverok/spylls) (MPL 2.0). The corrections are Echo's own (`spelling.py`).

@@ -12,6 +12,7 @@ import embedding
 import history
 import language
 import mywriting
+import spelling
 from arabic import fold as key, normalize
 from database import get_db_connection
 from library import fail
@@ -175,8 +176,103 @@ def suggest(body: SuggestBody):
             if start:
                 threading.Thread(target=_rebuild, args=(body.user_id, body.project_id, signature, library), daemon=True, name="words").start()
         index = cached[1]
-        return blend(history.picked(conn, body.user_id, previous, prefix), language.suggest(prefix, before[-2:]),
-                     index.suggest(prefix, previous, SHOWN), history.finish(conn, body.user_id, body.project_id, before, prefix, body.after), index)
+        out = blend(history.picked(conn, body.user_id, previous, prefix), language.suggest(prefix, before[-2:]),
+                    index.suggest(prefix, previous, SHOWN), history.finish(conn, body.user_id, body.project_id, before, prefix, body.after), index)
+        # A word nothing begins with is probably a slip: the same list offers the right one.
+        if len(prefix) >= 3 and len(out["items"]) < 3 and _questioned(conn, body.user_id, body.project_id, [prefix]):
+            have = {i["text"] for i in out["items"]}
+            out["items"] = [{"text": w, "source": "spelling"} for w in spelling.corrections(prefix, before[-2:]) if w not in have] + out["items"]
+        return out
+    finally:
+        conn.close()
+
+
+def _questioned(conn, user_id, project_id, found):
+    """Those of the words that look misspelled. A name the writer keeps using is not."""
+    if not spelling.is_ready():
+        return []
+    own = {r["word"] for r in conn.execute("SELECT word FROM user_word WHERE user_id = ?", (user_id,))}
+    index = _indexes.get((user_id, project_id))
+    used = index[1].project.counts if index else {}
+    wrong = []
+    for w in found:
+        if w in own or (w[0] in "وفبلك" and w[1:] in own) or spelling.is_right(w):
+            continue
+        if used.get(w, 0) >= 3 and not spelling.in_dictionary(w):
+            near = spelling.corrections(w)
+            if not near or key(near[0]) != key(w) and w not in spelling.SLIPS:
+                if used[w] >= 5 or not near:
+                    continue
+        wrong.append(w)
+    return wrong
+
+
+class SpellingBody(BaseModel):
+    user_id: int
+    project_id: int
+    words: List[str] = Field(max_length=3000)
+
+
+@router.post("/writing/spelling")
+def check_spelling(body: SpellingBody):
+    """Which of these words look misspelled. The page sends each different word once, not the text."""
+    if not spelling.is_ready():
+        fail(503, "spelling_missing", "The dictionary is not here")
+    asked = {w: clean[0] for w in body.words if len(w) <= 40 and len(clean := words(w)) == 1}
+    conn = get_db_connection()
+    try:
+        wrong = set(_questioned(conn, body.user_id, body.project_id, list(dict.fromkeys(asked.values()))))
+        return {"wrong": [w for w, clean in asked.items() if clean in wrong]}
+    finally:
+        conn.close()
+
+
+class CorrectionBody(BaseModel):
+    word: str = Field(min_length=1, max_length=40)
+    before: str = Field(default="", max_length=150)
+
+
+@router.post("/writing/corrections")
+def correct_spelling(body: CorrectionBody):
+    found = words(body.word)
+    return {"items": spelling.corrections(found[0], words(body.before)[-2:]) if found and spelling.is_ready() else []}
+
+
+class OwnWordBody(BaseModel):
+    user_id: int
+    word: str = Field(min_length=1, max_length=40)
+
+
+@router.post("/writing/dictionary")
+def add_word(body: OwnWordBody):
+    found = words(body.word)
+    if len(found) != 1:
+        fail(422, "not_a_word", "One Arabic word is expected")
+    conn = get_db_connection()
+    try:
+        conn.execute("INSERT OR IGNORE INTO user_word VALUES (?, ?)", (body.user_id, found[0]))
+        conn.commit()
+        return {"word": found[0]}
+    finally:
+        conn.close()
+
+
+@router.get("/writing/dictionary")
+def own_words(user_id: int):
+    conn = get_db_connection()
+    try:
+        return {"words": [r["word"] for r in conn.execute("SELECT word FROM user_word WHERE user_id = ? ORDER BY word", (user_id,))]}
+    finally:
+        conn.close()
+
+
+@router.delete("/writing/dictionary")
+def remove_word(user_id: int, word: str):
+    conn = get_db_connection()
+    try:
+        conn.execute("DELETE FROM user_word WHERE user_id = ? AND word = ?", (user_id, word))
+        conn.commit()
+        return {"word": word}
     finally:
         conn.close()
 

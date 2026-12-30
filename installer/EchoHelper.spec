@@ -6,7 +6,8 @@ for package in ("chromadb", "chromadb_rust_bindings", "onnxruntime", "tokenizers
     d, b, h = collect_all(package)
     datas += d; binaries += b; hiddenimports += h
 
-datas += [("../language/ar.db", "language")]
+datas += [(f"../language/{name}", "language") for name in ("ar.db", "spelling.db", "ar.aff")]
+hiddenimports += ["spylls.hunspell.readers", "spylls.hunspell.readers.file_reader", "spylls.hunspell.algo.lookup", "spylls.hunspell.algo.capitalization", "spylls.hunspell.data.dic"]
 
 a = Analysis(["../echo_app.py"], pathex=[".."], datas=datas, binaries=binaries, hiddenimports=hiddenimports + ["main"],
              excludes=["tkinter", "matplotlib", "torch", "tensorflow", "pytest", "IPython"])

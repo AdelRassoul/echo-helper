@@ -522,6 +522,24 @@ def run_migrations():
             conn.rollback()
             raise
 
+    # Migration 9: words the writer told the spell checker are right
+    if current_version < 9:
+        print("🔄 Running migration 9: Own dictionary...")
+        cursor = conn.cursor()
+        try:
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("""CREATE TABLE user_word (
+                user_id INTEGER NOT NULL REFERENCES app_user(user_id) ON DELETE CASCADE,
+                word TEXT NOT NULL, PRIMARY KEY (user_id, word)) WITHOUT ROWID""")
+            cursor.execute("INSERT INTO schema_version (version) VALUES (9)")
+            conn.commit()
+            print("✅ Migration 9 completed successfully")
+        except Exception as e:
+            print(f"❌ Migration 9 failed: {e}")
+            conn.rollback()
+            raise
+
     print(f"✅ Database is at schema version: {get_current_schema_version(conn)}")
     conn.close()
 

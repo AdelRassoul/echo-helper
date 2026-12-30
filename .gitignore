@@ -9,3 +9,4 @@ build/
 dist/
 *.ico
 !language/ar.db
+!language/spelling.db

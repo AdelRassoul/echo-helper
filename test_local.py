@@ -18,7 +18,7 @@ def main():
     res = session.get(f"{BASE_URL}/health")
     assert res.status_code == 200
     data = res.json()
-    assert data["status"] == "ok" and data["schema_version"] == 8
+    assert data["status"] == "ok" and data["schema_version"] == 9
     print(f"✅ Health OK. Schema version: {data['schema_version']}, Dir: {data['data_dir']}")
 
     print_step("1. Users (Idempotency & Updates)")

@@ -356,6 +356,23 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert offered("المد", "في")[0][1] == "language"
     ok("What the writer picks comes first next time, and can be forgotten.")
 
+    # ---- spelling ----
+    check = lambda *w, who=user: http.post("/writing/spelling", json={"user_id": who, "project_id": book, "words": list(w)}).json()["wrong"]
+    assert check(*"كانت المدينة تستيقظ يعدّ أبى أبدأ وسيكتبونها فاستقبلوه إنترنت مسؤولية".split()) == []
+    slips = "المدينه الى لاكن انت لأنة ذالك إنتهى شئ جدااااا".split()
+    assert check(*slips, "Echo", "") == slips
+    fix = lambda w, before="": http.post("/writing/corrections", json={"word": w, "before": before}).json()["items"]
+    for w, right in zip(slips, "المدينة إلى لكن أنت لأنه ذلك انتهى شيء جدا".split()):
+        assert fix(w)[0] == right, (w, fix(w))
+    assert fix("ماهذا")[0] == "ما هذا" and fix("فيالبيت")[0] == "في البيت" and fix("abc") == []
+    assert offered("مدرصة")[0] == ("مدرسة", "spelling")
+    assert check("زرقشان") == ["زرقشان"]
+    assert http.post("/writing/dictionary", json={"user_id": user, "word": "زرقشانُ"}).json() == {"word": "زرقشان"}
+    assert check("زرقشان", "وزرقشان") == [] and http.get("/writing/dictionary", params={"user_id": user}).json() == {"words": ["زرقشان"]}
+    http.delete("/writing/dictionary", params={"user_id": user, "word": "زرقشان"})
+    assert check("زرقشان") == ["زرقشان"] and http.post("/writing/dictionary", json={"user_id": user, "word": "كلمتان هنا"}).status_code == 422
+    ok("Misspelled words are found and corrected, right ones are left alone, and the writer's own words are kept.")
+
     # ---- updating ----
     import json as js
     import update

@@ -28,7 +28,7 @@ Standard Codes:
 
 ## 1. Health & System
 GET /health
-- Response (200): {"status": "ok", "version": "1.2.0", "can_update": true, "schema_version": 8, "data_dir": "/home/user/Echo"}
+- Response (200): {"status": "ok", "version": "1.3.0", "can_update": true, "schema_version": 9, "data_dir": "/home/user/Echo"}
 
 ---
 
@@ -264,7 +264,7 @@ DELETE /import/{import_id}
 ## 10. Help while writing
 POST /writing/suggest
 - Request: {"user_id": 1, "project_id": 1, "prefix": "the letters typed so far", "before": "up to four words before, in the same sentence", "after": "what already follows the caret (optional)"}
-- Response (200): {"items": [{"text": "string", "source": "picked|language|project|library|history|echo", "from": "string (history and echo only)"}], "words": ["string"]}, at most 8 items. The text starts with the word being typed.
+- Response (200): {"items": [{"text": "string", "source": "picked|language|project|library|history|echo|spelling", "from": "string (history and echo only)"}], "words": ["string"]}, at most 8 items. The text starts with the word being typed.
 - Order: what the writer picks again and again (picked), the language, their other words (project, library), then up to 3 ways to finish the sentence: from their own writing in every project (history, up to 14 words), or a few words from a book (echo, up to 6).
 - With an empty prefix they are guesses for what comes next, and only when one is likely. Matching ignores hamza, taa marbuta and vowel marks.
 - "words" and the request's "previous" remain for versions of the site before helper 1.1.
@@ -273,6 +273,13 @@ POST /writing/chosen
 - Request: {"user_id": 1, "before": "the word before", "text": "what was picked"}. Response (200): {"kept": true}. Longer than three words is not kept.
 GET /writing/learned?user_id=1, DELETE /writing/learned?user_id=1
 - Response (200): {"picked": 12}. DELETE forgets them all.
+
+POST /writing/spelling
+- Request: {"user_id": 1, "project_id": 1, "words": ["each different word once"]}. Response (200): {"wrong": ["those that look misspelled"]}. A name used five times or more is taken as right.
+POST /writing/corrections
+- Request: {"word": "المدينه", "before": "the words before (optional)"}. Response (200): {"items": ["المدينة"]}, up to 4, best first.
+POST /writing/dictionary {"user_id": 1, "word": "string"}, GET /writing/dictionary?user_id=1, DELETE /writing/dictionary?user_id=1&word=string
+- The writer's own words, never questioned again.
 
 GET /update
 - Response (200): {"state": "idle|downloading|installing|current|failed", "done": 0, "total": 0, "version": "1.1.0"}
