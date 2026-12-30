@@ -28,7 +28,7 @@ Standard Codes:
 
 ## 1. Health & System
 GET /health
-- Response (200): {"status": "ok", "version": "1.0.0", "schema_version": 7, "data_dir": "/home/user/Echo"}
+- Response (200): {"status": "ok", "version": "1.2.0", "can_update": true, "schema_version": 8, "data_dir": "/home/user/Echo"}
 
 ---
 
@@ -263,10 +263,16 @@ DELETE /import/{import_id}
 
 ## 10. Help while writing
 POST /writing/suggest
-- Request: {"user_id": 1, "project_id": 1, "prefix": "string (the letters typed so far)", "before": "string (the one or two words before, in the same sentence)"}
-- Response (200): {"items": [{"text": "string", "source": "language|project|library"}], "words": ["string"]}, at most 7 items. A text may be a phrase of two or three words. With an empty prefix they are guesses for what comes next, and only when one is likely.
-- The language comes first, ranked by how well each word fits the words before it; the writer's own words follow and always keep up to 3 places. Matching ignores hamza, taa marbuta and vowel marks.
-- "words" (3 at most) and the request's "previous" remain for versions of the site before helper 1.1.
+- Request: {"user_id": 1, "project_id": 1, "prefix": "the letters typed so far", "before": "up to four words before, in the same sentence", "after": "what already follows the caret (optional)"}
+- Response (200): {"items": [{"text": "string", "source": "picked|language|project|library|history|echo", "from": "string (history and echo only)"}], "words": ["string"]}, at most 8 items. The text starts with the word being typed.
+- Order: what the writer picks again and again (picked), the language, their other words (project, library), then up to 3 ways to finish the sentence: from their own writing in every project (history, up to 14 words), or a few words from a book (echo, up to 6).
+- With an empty prefix they are guesses for what comes next, and only when one is likely. Matching ignores hamza, taa marbuta and vowel marks.
+- "words" and the request's "previous" remain for versions of the site before helper 1.1.
+
+POST /writing/chosen
+- Request: {"user_id": 1, "before": "the word before", "text": "what was picked"}. Response (200): {"kept": true}. Longer than three words is not kept.
+GET /writing/learned?user_id=1, DELETE /writing/learned?user_id=1
+- Response (200): {"picked": 12}. DELETE forgets them all.
 
 GET /update
 - Response (200): {"state": "idle|downloading|installing|current|failed", "done": 0, "total": 0, "version": "1.1.0"}

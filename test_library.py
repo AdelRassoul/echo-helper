@@ -319,6 +319,43 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert suggest("المد").json()["words"] == [w for w, _ in everyday[:3]]
     ok("The language comes first, fitted to the words before, and the writer's own words follow.")
 
+    # ---- finishing a sentence, and learning ----
+    old = http.post("/projects", json={"user_id": user, "title": "رسائل"}).json()["project_id"]
+    http.post("/nodes", json={"project_id": old, "kind": "txt", "name": "رسالة", "content": "وعد الحارس يونس أباه أن يعدّ المصابيح ما دام حيًّا، ولم يخبر أحدًا. نام.\nنظر الحارس يونس إلى البحر."})
+    here = http.post("/nodes", json={"project_id": book, "kind": "txt", "name": "الآن", "content": "سار ليلا. وعد الحارس يو"}).json()["node_id"]
+    def endings(prefix="", before="", who=user, project=book, **more):
+        r = http.post("/writing/suggest", json={"user_id": who, "project_id": project, "prefix": prefix, "before": before, **more})
+        return [(i["text"], i["source"], i["from"]) for i in r.json()["items"] if i["source"] in ("history", "echo")]
+    whole = "يونس أباه أن يعدّ المصابيح ما دام حيًّا، ولم يخبر أحدًا"
+    assert endings("يو", "وعد الحارس")[0] == (whole, "history", "رسائل · رسالة")
+    assert endings("", "وعد الحارس")[0][0] == whole and endings("الحار", "وَعَدَ")[0][0].startswith("الحارس يونس أباه")
+    assert endings("يو", "وعد الحارس", after=" أباه أن يعد") != [] and endings("", "وعد الحارس", after="يونس أباه أن") == []
+    assert [w for w, _ in offered("يو", "وعد الحارس")][0] == "يونس"
+    assert endings("", "نام") == [] and endings("زز", "وعد الحارس") == [] and endings("يو") == []
+    long = "كلمة أولى " + " ".join(f"كلمة{chr(0x628 + i)}" for i in range(20)) + "."
+    http.put(f"/nodes/{here}/content", json={"content": long})
+    assert len(endings("", "كلمة أولى")[0][0].split()) == 14
+    conn = main.get_db_connection()
+    shelf = conn.execute("SELECT c.text, b.title FROM library_chunk c JOIN library_book b USING (lib_book_id) WHERE b.user_id = ? AND length(c.text) > 200 LIMIT 1", (user,)).fetchone()
+    conn.close()
+    start = re.findall(r"[\u0621-\u0652]+", shelf["text"])[:3]
+    lines = [e for e in endings("", " ".join(start)) if e[1] == "echo"]
+    assert all(len(e[0].split()) <= 6 and e[0].split()[0] in shelf["text"] for e in lines)
+    ok(f"A sentence is finished from the writer's own work in every project, and books lend a few words ({len(lines)} here).")
+
+    pick = lambda text, before="", who=user: http.post("/writing/chosen", json={"user_id": who, "before": before, "text": text}).json()
+    assert offered("المد", "في")[0][1] == "language"
+    pick("المدار", "في")
+    assert offered("المد", "في")[0] == ("المدار", "picked") and offered("المد", "على")[0][1] == "language"
+    assert offered("", "في")[0] == ("المدار", "picked")
+    pick("المدار", "على")
+    assert offered("المد", "من")[0] == ("المدار", "picked")
+    assert pick("جملة طويلة من خمس كلمات") == {"kept": False}
+    assert http.get("/writing/learned", params={"user_id": user}).json() == {"picked": 1}
+    http.delete("/writing/learned", params={"user_id": user})
+    assert offered("المد", "في")[0][1] == "language"
+    ok("What the writer picks comes first next time, and can be forgotten.")
+
     # ---- updating ----
     import json as js
     import update

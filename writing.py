@@ -9,6 +9,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 import embedding
+import history
 import language
 import mywriting
 from arabic import fold as key, normalize
@@ -18,7 +19,7 @@ from library import fail
 router = APIRouter()
 
 WORD = re.compile(r"[\u0621-\u063a\u0641-\u064a\u0671-\u06d3]+")
-SHOWN, OWN_PLACES = 7, 3
+SHOWN, OWN_PLACES = 8, 2
 PROJECT_WEIGHT = 50     # a name from this project beats a common word from the library
 ECHO_SIMILARITY = 0.70  # bge-m3 gives unrelated texts about 0.35, and rarely above 0.51
 ECHO_LEAD = 0.20        # and it must stand out from the writer's other paragraphs
@@ -33,8 +34,9 @@ def words(text):
 
 class Vocabulary:
     def __init__(self, texts):
-        self.counts, pairs = Counter(), defaultdict(Counter)
+        self.counts, pairs, self.last = Counter(), defaultdict(Counter), set()
         for text in texts:
+            self.last.update(found[-1] for line in text.split("\n") if (found := words(line)))
             found = words(text)
             self.counts.update(found)
             for a, b in zip(found, found[1:]):
@@ -47,8 +49,8 @@ class Index:
     """The user's library and one project, sorted so a prefix is found at once."""
     def __init__(self, library, project):
         self.library, self.project = library, project
-        # A word seen once in the project may be half typed when it was autosaved.
-        own = {w: n for w, n in project.counts.items() if n > 1 or w in library.counts}
+        # A word seen once, at the end of its line, may be half typed when it was autosaved.
+        own = {w: n for w, n in project.counts.items() if n > 1 or w in library.counts or w not in project.last}
         score = Counter({w: n for w, n in library.counts.items() if n > 1})
         for w, n in own.items():
             score[w] += n * PROJECT_WEIGHT
@@ -104,7 +106,8 @@ def _library_vocabulary(user_id, signature):
 def _build_index(user_id, project_id, signature, library):
     conn = get_db_connection()
     try:
-        texts = [r["content"] for r in conn.execute("SELECT content FROM node WHERE project_id = ? AND content IS NOT NULL", (project_id,))]
+        texts = [r["content"] for r in conn.execute(
+            "SELECT content FROM node JOIN project USING (project_id) WHERE user_id = ? AND content IS NOT NULL", (user_id,))]
     finally:
         conn.close()
     built = (signature, Index(library, Vocabulary(texts)))
@@ -121,12 +124,19 @@ def _rebuild(*what):
             _building.discard("index")
 
 
-def blend(usual, own, index):
-    """The language first, then what this writer uses. Their words always keep some of the places."""
-    own = [w for w in own if w not in usual]
-    usual = usual[:SHOWN - min(len(own), OWN_PLACES)]
-    items = [{"text": w, "source": "language"} for w in usual]
-    items += [{"text": w, "source": "project" if w in index.project.counts else "library"} for w in own[:SHOWN - len(usual)]]
+def blend(picks, usual, own, sentences, index):
+    """What they pick again and again, the language, their other words, then ways to finish the
+    sentence. Their words and sentences always keep some of the places."""
+    shown = min(SHOWN - len(sentences), 5 if sentences else SHOWN)
+    # The word their own sentence goes on with is the best guess for this one.
+    led = [w for s in sentences if s["source"] == "history" and (w := words(s["text"])[0]) not in picks][:1]
+    usual = [w for w in usual if w not in picks and w not in led]
+    own = led + [w for w in own if w not in usual and w not in picks and w not in led]
+    usual = usual[:shown - len(picks) - min(len(own), OWN_PLACES)]
+    mine = lambda w: {"text": w, "source": "project" if w in index.project.counts or w in led else "library"}
+    items = [{"text": w, "source": "picked"} for w in picks] + [mine(w) for w in led] + [{"text": w, "source": "language"} for w in usual]
+    items += [mine(w) for w in own[len(led):][:max(0, shown - len(items))]]
+    items += sentences
     return {"items": items, "words": [i["text"] for i in items][:3]}   # "words" is what versions of the site before 1.1 read
 
 
@@ -135,13 +145,14 @@ class SuggestBody(BaseModel):
     project_id: int
     prefix: str = Field(default="", max_length=60)
     previous: str = Field(default="", max_length=60)
-    before: str = Field(default="", max_length=150)   # the two words before
+    before: str = Field(default="", max_length=150)   # the words before, in the same sentence
+    after: str = Field(default="", max_length=100)     # what already follows the caret
 
 
 @router.post("/writing/suggest")
 def suggest(body: SuggestBody):
     prefix = "".join(words(body.prefix))
-    before = (words(body.before) or words(body.previous))[-2:]
+    before = (words(body.before) or words(body.previous))[-4:]
     previous = before[-1] if before else ""
     if len(prefix) < 2 and (prefix or not previous):
         return {"words": [], "items": []}
@@ -164,7 +175,48 @@ def suggest(body: SuggestBody):
             if start:
                 threading.Thread(target=_rebuild, args=(body.user_id, body.project_id, signature, library), daemon=True, name="words").start()
         index = cached[1]
-        return blend(language.suggest(prefix, before), index.suggest(prefix, previous, SHOWN), index)
+        return blend(history.picked(conn, body.user_id, previous, prefix), language.suggest(prefix, before[-2:]),
+                     index.suggest(prefix, previous, SHOWN), history.finish(conn, body.user_id, body.project_id, before, prefix, body.after), index)
+    finally:
+        conn.close()
+
+
+class ChosenBody(BaseModel):
+    user_id: int
+    before: str = Field(default="", max_length=60)
+    text: str = Field(min_length=1, max_length=80)
+
+
+@router.post("/writing/chosen")
+def chosen(body: ChosenBody):
+    """A suggestion was taken. Only the word before it and the words themselves are kept, on this computer."""
+    found = words(body.text)
+    if not 1 <= len(found) <= 3:
+        return {"kept": False}
+    conn = get_db_connection()
+    try:
+        history.remember(conn, body.user_id, (words(body.before) or [""])[-1], " ".join(found))
+        return {"kept": True}
+    finally:
+        conn.close()
+
+
+@router.get("/writing/learned")
+def learned(user_id: int):
+    conn = get_db_connection()
+    try:
+        return {"picked": conn.execute("SELECT count(DISTINCT text) FROM word_choice WHERE user_id = ?", (user_id,)).fetchone()[0]}
+    finally:
+        conn.close()
+
+
+@router.delete("/writing/learned")
+def forget_learned(user_id: int):
+    conn = get_db_connection()
+    try:
+        conn.execute("DELETE FROM word_choice WHERE user_id = ?", (user_id,))
+        conn.commit()
+        return {"picked": 0}
     finally:
         conn.close()
 

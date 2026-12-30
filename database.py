@@ -503,6 +503,25 @@ def run_migrations():
             conn.rollback()
             raise
 
+    # Migration 8: which suggestions the writer picks, so those come first next time
+    if current_version < 8:
+        print("🔄 Running migration 8: Picked words...")
+        cursor = conn.cursor()
+        try:
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("""CREATE TABLE word_choice (
+                user_id INTEGER NOT NULL REFERENCES app_user(user_id) ON DELETE CASCADE,
+                before TEXT NOT NULL, text TEXT NOT NULL, used INTEGER NOT NULL, last_used TEXT NOT NULL,
+                PRIMARY KEY (user_id, before, text)) WITHOUT ROWID""")
+            cursor.execute("INSERT INTO schema_version (version) VALUES (8)")
+            conn.commit()
+            print("✅ Migration 8 completed successfully")
+        except Exception as e:
+            print(f"❌ Migration 8 failed: {e}")
+            conn.rollback()
+            raise
+
     print(f"✅ Database is at schema version: {get_current_schema_version(conn)}")
     conn.close()
 
