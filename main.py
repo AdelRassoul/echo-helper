@@ -386,7 +386,7 @@ def health_check():
         conn.close()
         return {
             "status": "ok",
-            "version": "1.0.0",
+            "version": "1.0.1",
             "schema_version": schema_version,
             "data_dir": str(ECHO_DIR)
         } if fk_status == 1 else {"status": "error", "detail": "foreign keys disabled", "code": "validation_error"}

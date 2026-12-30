@@ -14,8 +14,8 @@ logger = logging.getLogger("echo_helper")
 
 MODEL_ID = "echo-arabert"
 MODEL_DIR = ECHO_DIR / "models" / MODEL_ID
-# Published as one release of the project: https://github.com/AdelRassoul/echo-helper/releases/tag/models-v1
-URL = "https://github.com/AdelRassoul/echo-helper/releases/download/models-v1"
+# Published at https://huggingface.co/limit7/echo-arabert. Fixed to one commit, so a later upload cannot change what users get.
+URL = "https://huggingface.co/limit7/echo-arabert/resolve/b3640db4fe175419db08d03af61cd5cce8ede401"
 FILES = {   # name: (size, sha256)
     "type.onnx": (137428331, "a09e4a4935a6f40f55769ac31cb4dbff1a5257bee0b81cb08c068dc878ba6bc8"),
     "genre.onnx": (137438419, "24cd32575fb898f5b7887f1ef55fb1d3e9c6e8dcff52ada6778d44ac41dba885"),

@@ -277,6 +277,8 @@ POST /writing/echoes
 ## 11. Classifier and project analysis
 The classifier is the project's own: AraBERT fine-tuned for text type and genre. Its files go in Echo/models/echo-arabert.
 
+The files come from https://huggingface.co/limit7/echo-arabert, fixed to one commit and checked by size and sha256.
+
 GET /models/classifier
 - Response (200): {"id": "echo-arabert", "state": "missing|downloading|ready|failed", "downloaded_bytes": 0, "total_bytes": 276644343, "error": null}
 

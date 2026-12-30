@@ -28,3 +28,23 @@ count = subprocess.run(["tasklist", "/FI", "IMAGENAME eq EchoHelper.exe"], captu
 assert count == 1, count
 subprocess.run(["python", "test_local.py"], check=True)
 print("installed, starts with Windows, one copy only, and answers correctly")
+
+# The classifier, downloaded from its public page by the installed program and used on a real poem.
+api = "http://127.0.0.1:8731"
+session = requests.Session()
+user = session.post(f"{api}/users", json={"cloud_user_id": 424242, "username": "classifier_check", "display_name": "Check"}).json()["user_id"]
+session.headers["X-Echo-User"] = str(user)
+project = session.post(f"{api}/projects", json={"user_id": user, "title": "ديوان", "quote": "شعر"}).json()["project_id"]
+node = session.post(f"{api}/nodes", json={"project_id": project, "parent_id": None, "kind": "txt", "name": "قصيدة.txt", "content": "", "position": 0}).json()["node_id"]
+started = time.time()
+session.post(f"{api}/models/classifier/download").raise_for_status()
+while (state := session.get(f"{api}/models/classifier").json())["state"] == "downloading":
+    assert time.time() - started < 900, state
+    time.sleep(2)
+assert state["state"] == "ready", state
+print(f"classifier downloaded and checked in {time.time() - started:.0f} s")
+poem = ["على قدر أهل العزم تأتي العزائم", "وتأتي على قدر الكرام المكارم", "وتعظم في عين الصغير صغارها", "وتصغر في عين العظيم العظائم"]
+answer = session.post(f"{api}/writing/labels", json={"user_id": user, "node_id": node, "paragraphs": poem})
+assert answer.ok, answer.text
+print("labels:", answer.json())
+assert {row["type"] for row in answer.json()["labels"]} == {"شعر"}, answer.json()
