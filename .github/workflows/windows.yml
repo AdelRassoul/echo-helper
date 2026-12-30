@@ -3,7 +3,7 @@ name: Windows installer
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "tools/**", ".github/workflows/language.yml"]
+    paths-ignore: ["**.md", "tools/**", ".github/workflows/language.yml", ".github/workflows/try.yml"]
 concurrency:
   group: installer
   cancel-in-progress: true
