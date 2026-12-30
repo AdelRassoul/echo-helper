@@ -101,6 +101,26 @@ def _library_vocabulary(user_id, signature):
     return have or (None, Vocabulary([]))
 
 
+def _build_index(user_id, project_id, signature, library):
+    conn = get_db_connection()
+    try:
+        texts = [r["content"] for r in conn.execute("SELECT content FROM node WHERE project_id = ? AND content IS NOT NULL", (project_id,))]
+    finally:
+        conn.close()
+    built = (signature, Index(library, Vocabulary(texts)))
+    _indexes.clear()  # only the open project is worth keeping
+    _indexes[(user_id, project_id)] = built
+    return built
+
+
+def _rebuild(*what):
+    try:
+        _build_index(*what)
+    finally:
+        with _lock:
+            _building.discard("index")
+
+
 def blend(usual, own, index):
     """The language first, then what this writer uses. Their words always keep some of the places."""
     own = [w for w in own if w not in usual]
@@ -134,11 +154,15 @@ def suggest(body: SuggestBody):
         library_signature, library = _library_vocabulary(body.user_id, size)
         signature = (library_signature, project["updated_at"])
         cached = _indexes.get((body.user_id, body.project_id))
-        if not cached or cached[0] != signature:
-            texts = [r["content"] for r in conn.execute("SELECT content FROM node WHERE project_id = ? AND content IS NOT NULL", (body.project_id,))]
-            cached = (signature, Index(library, Vocabulary(texts)))
-            _indexes.clear()  # only the open project is worth keeping
-            _indexes[(body.user_id, body.project_id)] = cached
+        if not cached:
+            cached = _build_index(body.user_id, body.project_id, signature, library)
+        elif cached[0] != signature:
+            # Every save changes the project. The words known a moment ago answer now, the new ones follow.
+            with _lock:
+                start = "index" not in _building
+                _building.add("index")
+            if start:
+                threading.Thread(target=_rebuild, args=(body.user_id, body.project_id, signature, library), daemon=True, name="words").start()
         index = cached[1]
         return blend(language.suggest(prefix, before), index.suggest(prefix, previous, SHOWN), index)
     finally:

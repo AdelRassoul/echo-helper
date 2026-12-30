@@ -294,9 +294,11 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     language.is_ready = lambda: False        # first the writer's own words alone
     suggest("شه")
     for _ in range(100):
-        if user not in writing._building:
+        if not writing._building:
             break
         time.sleep(0.05)
+    suggest("شه")                            # sees the books, and renews its words aside
+    time.sleep(0.3)
     assert suggest("شه").json()["words"] == ["شهريار"]
     assert "المدينة" in suggest("المد").json()["words"] and "الأبنية" in suggest("الابن").json()["words"]
     assert suggest("", "الليل").json()["words"] == ["طويل"]
