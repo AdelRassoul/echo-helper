@@ -11,7 +11,7 @@ from library import fail
 
 router = APIRouter()
 
-KEPT_PER_FILE = 60   # requests, not single results
+KEPT_PER_FILE = 1000   # requests, not single results: each one cost the writer some of their quota
 GENERATED = {"alternative_phrasing", "continue", "inspire"}
 Kind = Literal["alternative_phrasing", "continue", "inspire", "web_snippet", "recommendation"]
 

@@ -126,6 +126,7 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     for method, path, body in [("GET", "", None), ("POST", "", {"kind": "inspire", "items": [{"body": "x"}]}), ("DELETE", "/" + first["batch"], None), ("PUT", f"/{first['suggestion_ids'][0]}", {"outcome": "pending"})]:
         assert http.request(method, f"/nodes/{node}/suggestions{path}", json=body, headers={"X-Echo-User": str(other)}).status_code == 404
     assert http.delete(f"/nodes/{node}/suggestions/{first['batch']}").status_code == 200
+    __import__("suggestions").KEPT_PER_FILE = 60
     for _ in range(63):
         keep("inspire")
     assert len(http.get(f"/nodes/{node}/suggestions").json()["batches"]) == 60

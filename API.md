@@ -318,7 +318,7 @@ GET /projects/{project_id}/analysis
 ---
 
 ## 12. Saved AI results
-Each request's results are kept with the file (the last 60 requests), so an earlier one can be used again.
+Each request's results are kept with the file (the last 1000 requests; 60 before helper 1.4), so an earlier one can be used again.
 
 POST /nodes/{node_id}/suggestions
 - Request: {"kind": "alternative_phrasing|continue|inspire|web_snippet|recommendation", "about": "string", "items": [{"body": "string", "source_title", "source_author", "source_url"}]}
