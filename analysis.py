@@ -108,6 +108,35 @@ def paragraph_labels(body: LabelsBody):
         conn.close()
 
 
+class KindBody(BaseModel):
+    paragraphs: List[str] = Field(max_length=5000)
+    index: int = Field(ge=0)
+
+
+def read_kind(texts):
+    """What the classifier says of these passages together: types add up to 1, each genre stands alone."""
+    labels = classifier._load()[0]
+    types = classifier.classify(texts, "type").mean(0)
+    genres = classifier.classify(texts, "genre").mean(0)
+    return {"types": [{"name": labels["type"][i], "score": round(float(types[i]), 3), "certainty": classifier.certainty(types[i])}
+                      for i in types.argsort()[::-1][:3] if types[i] >= 0.05],
+            "genres": [{"name": GENRE_NAMES.get(labels["genre"][i], labels["genre"][i]), "score": round(float(genres[i]), 3), "certainty": classifier.certainty(genres[i])}
+                       for i in genres.argsort()[::-1][:4] if genres[i] >= labels["genre_threshold"]]}
+
+
+@router.post("/writing/kind")
+def passage_kind(body: KindBody):
+    """Type and genres of the passage a paragraph belongs to, or how many letters are still missing."""
+    if not classifier.is_ready():
+        fail(409, "classifier_missing", "The classifier is not installed yet")
+    if body.index >= len(body.paragraphs):
+        fail(422, "invalid", "No such paragraph")
+    text = next((text for numbers, text in groups(body.paragraphs) if body.index in numbers), None)
+    if text is None:
+        return {"types": None, "genres": None, "missing": max(1, MIN_LETTERS - letters(body.paragraphs[body.index]))}
+    return {**read_kind([text]), "missing": 0}
+
+
 # ---------- project analysis ----------
 
 COMMON = {fold(w) for w in """في من على الى إلى عن أن إن ان لا ما لم لن قد هو هي هم هن هما أنا أنت نحن كان كانت كانوا يكون تكون هذا هذه هؤلاء ذلك تلك التي الذي الذين اللواتي ثم أو أم
@@ -183,14 +212,8 @@ def project_analysis(project_id: int):
             out["close_books"] = close_books(conn, project["user_id"], written)
         if out["classifier"] and out["enough"]:
             sample = spread(passages, SAMPLE)
-            labels = classifier._load()[0]
             out["read"] = len(sample)
-            types = classifier.classify(sample, "type").mean(0)
-            genres = classifier.classify(sample, "genre").mean(0)
-            out["types"] = [{"name": labels["type"][i], "score": round(float(types[i]), 3), "certainty": classifier.certainty(types[i])}
-                            for i in types.argsort()[::-1][:3] if types[i] >= 0.05]
-            out["genres"] = [{"name": GENRE_NAMES.get(labels["genre"][i], labels["genre"][i]), "score": round(float(genres[i]), 3), "certainty": classifier.certainty(genres[i])}
-                             for i in genres.argsort()[::-1][:4] if genres[i] >= labels["genre_threshold"]]
+            out.update(read_kind(sample))
         return out
     finally:
         conn.close()

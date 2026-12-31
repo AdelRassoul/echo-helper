@@ -99,6 +99,12 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     assert http.get(f"/projects/{project}/analysis", headers={"X-Echo-User": str(other)}).status_code == 404
     print("✅ Only changed paragraphs are read again, a few at a time, and only for their owner.")
 
+    kind = lambda index: http.post("/writing/kind", json={"paragraphs": paragraphs, "index": index})
+    assert kind(2).json()["types"][0]["name"] == "شعر" and kind(5).json()["types"][0]["name"] == "رواية"
+    assert [g["name"] for g in kind(5).json()["genres"]] == ["جريمة"] and kind(5).json()["missing"] == 0
+    assert kind(8).json()["types"] is None and 0 < kind(8).json()["missing"] <= 70 and kind(99).status_code == 422
+    print("✅ One passage is read for type and genres, or says how much is missing.")
+
     text = "\n".join([NOVEL] * 5 + ["- من أنت؟", "- لا أحد!"])
     big = http.post("/projects", json={"user_id": user, "title": "ثانٍ"}).json()["project_id"]
     http.post("/nodes", json={"project_id": big, "kind": "md", "name": "a", "content": text})

@@ -20,7 +20,7 @@ from library import fail
 router = APIRouter()
 logger = logging.getLogger("echo_helper")
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 TRIES, PAUSE = 30, 5
 LATEST = "https://api.github.com/repos/AdelRassoul/echo-helper/releases/latest"
 OURS = "https://github.com/AdelRassoul/echo-helper/releases/download/"
