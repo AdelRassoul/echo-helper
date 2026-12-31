@@ -47,36 +47,51 @@ def available():
     return bool(SPACE) and bool(_online()) and time.time() - _failed_at > 60
 
 
-def _request(method, url, body=None):
-    """Waits for the answer. Allowed in a worker, where it does not freeze the page."""
-    from js import XMLHttpRequest
-    x = XMLHttpRequest.new()
-    x.open(method, url, False)
-    if body is not None:
-        x.setRequestHeader("Content-Type", "application/json")
-        x.send(body)
-    else:
-        x.send()
-    if x.status != 200:
-        raise RuntimeError(f"The models answered {x.status}")
-    return x.responseText
+MOST = {"embed": 16, "classify": 8}      # passages in one question
+_answers = collections.OrderedDict()     # question -> its rows
+_wanted = None                           # the question the page should ask next
 
 
-def ask(what, *data):
-    """One call to the Space: it is asked, then its answer is read. Rows come back as 16-bit numbers."""
+class Waiting(BaseException):
+    """A model has to answer first. Not an Exception, so nobody on the way takes it for a failure:
+    the piece of work stops, the page asks over the internet, and the same work runs again with the
+    answer in hand. Meanwhile everything else, saving above all, goes on."""
+
+
+def ask(what, texts, *more):
+    global _wanted
+    import numpy as np
+    out = []
+    for i in range(0, len(texts), MOST[what]):
+        key = (what, tuple(texts[i:i + MOST[what]]), *more)
+        if key not in _answers:
+            _wanted = key
+            raise Waiting()
+        _answers.move_to_end(key)
+        out.append(_answers[key])
+    return np.vstack(out)
+
+
+def question(wanted):
+    """What to ask: (address, body)."""
+    what, texts, *more = wanted
+    return f"{SPACE}/gradio_api/call/{what}", json.dumps({"data": [list(texts), *more]})
+
+
+def answered(key, text):
+    """Rows come back as 16-bit numbers. No text means the Space did not answer: words alone, for a minute."""
     global _failed_at
     import numpy as np
     try:
-        started = json.loads(_request("POST", f"{SPACE}/gradio_api/call/{what}", json.dumps({"data": data})))
-        answer = _request("GET", f"{SPACE}/gradio_api/call/{what}/{started['event_id']}")
-        event, _, rest = answer.rpartition("event: ")[2].partition("\n")
+        event, _, rest = text.rpartition("event: ")[2].partition("\n")
         if event.strip() != "complete":
-            raise RuntimeError("The models could not answer")
+            raise ValueError
         rows, raw = json.loads(rest.strip().removeprefix("data:"))[0].split(":", 1)
-        return np.frombuffer(base64.b64decode(raw), dtype="<f2").astype("f4").reshape(int(rows), -1)
+        _answers[key] = np.frombuffer(base64.b64decode(raw), dtype="<f2").astype("f4").reshape(int(rows), -1)
+        while len(_answers) > 60:
+            _answers.popitem(last=False)
     except Exception:
         _failed_at = time.time()
-        raise
 
 
 import embedding
@@ -99,17 +114,10 @@ import classifier
 LABELS = {"type": ["رواية", "سيناريو ومسرح", "شعر", "مقال", "خبر صحفي", "مدونة", "سيرة ومذكرات", "نص ديني"],
           "genre": ["poetry", "أدبي", "أطفال", "أكاديمي", "اجتماعي", "اقتصادي", "تاريخي", "ثقافي", "جريمة", "خيال علمي", "دراما", "ديني", "رعب",
                     "رومانسية", "سياسي", "شخصي", "فانتازيا", "فلسفية", "كوميديا", "مغامرة", "واقعية"], "genre_threshold": 0.4}
-_last = (None, None)
-
-
 def _classify(texts, what):
     """Both answers come together, so the second question costs nothing."""
-    global _last
-    key = tuple(texts)
-    if _last[0] != key:
-        _last = (key, ask("classify", [t[:600] for t in texts]))
-    n = len(LABELS["type"])
-    return _last[1][:, :n] if what == "type" else _last[1][:, n:]
+    rows, n = ask("classify", [t[:600] for t in texts]), len(LABELS["type"])
+    return rows[:, :n] if what == "type" else rows[:, n:]
 
 
 classifier.is_ready = available
@@ -185,25 +193,38 @@ class _Vectors(types.ModuleType):
 sys.modules["vectors"] = _Vectors("vectors")
 
 # ---------- the helper itself ----------
+import kinds
 import library
 import main
 import transfer
 import update
 
 update.can_update = lambda: False
+main.logger.addFilter(lambda record: _wanted is None)     # a request that stopped to ask a model is not an error
 library.ONE_BATCH = True
+kinds.BATCH = 4       # short questions, so a search never waits long behind them
 transfer.clean_old_imports()
 library.start()
 _had_models = available()
 
 
 def busy():
-    return bool(_later) or not library._queue.empty()
+    return bool(_later) or not library._queue.empty() or (available() and not _had_models)
+
+
+def internet_back():
+    """Books that waited for the models are put back in line."""
+    global _failed_at
+    _failed_at = 0
+    if available():
+        library.model_ready()
+        library.enqueue_kinds()
 
 
 def step():
-    """One small piece of the waiting work. True while there is more."""
-    global _had_models
+    """One small piece of the waiting work. Gives back the question it stopped at, if any."""
+    global _had_models, _wanted
+    _wanted = None
     now = available()
     if now and not _had_models:       # the internet is back: what waited for the models goes on
         library.model_ready()
@@ -212,12 +233,19 @@ def step():
     if _later:
         _later.popleft().run()
     elif not library._queue.empty():
-        library.work_once()
-    return busy()
+        job = library._queue.queue[0]
+        try:
+            library.work_once()
+        except Waiting:
+            library._queue.put(job)
+            return _wanted
+    return None
 
 
 async def call(method, path, headers, body):
     """One request, exactly as the installed helper would receive it."""
+    global _wanted
+    _wanted = None
     path, _, query = path.partition("?")
     from urllib.parse import unquote
     out, sent = {"status": 500, "headers": [], "body": []}, False
@@ -235,9 +263,15 @@ async def call(method, path, headers, body):
         else:
             out["body"].append(message.get("body", b""))
 
-    await main.app({
-        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "path": unquote(path), "raw_path": path.encode(),
-        "query_string": query.encode(), "root_path": "", "scheme": "http", "client": ("phone", 1), "server": ("127.0.0.1", 8731), "state": {},
-        "headers": [(b"host", b"127.0.0.1"), (b"content-length", str(len(body)).encode()), *((k.lower().encode(), v.encode("latin-1")) for k, v in headers)]
-    }, receive, send)
+    try:
+        await main.app({
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "path": unquote(path), "raw_path": path.encode(),
+            "query_string": query.encode(), "root_path": "", "scheme": "http", "client": ("phone", 1), "server": ("127.0.0.1", 8731), "state": {},
+            "headers": [(b"host", b"127.0.0.1"), (b"content-length", str(len(body)).encode()), *((k.lower().encode(), v.encode("latin-1")) for k, v in headers)]
+        }, receive, send)
+    except BaseException:             # Waiting, alone or wrapped in a group by the web framework
+        if _wanted is None:
+            raise
+    if _wanted is not None:
+        return 0, _wanted, b""        # ask this, then send the same request again
     return out["status"], out["headers"], b"".join(out["body"])

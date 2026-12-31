@@ -121,7 +121,7 @@ def _load():
             tokenizer.enable_truncation(labels["max_len"])
             tokenizer.enable_padding(pad_id=tokenizer.token_to_id("[PAD]"), pad_token="[PAD]")
             options = onnxruntime.SessionOptions()
-            options.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 2)
+            options.intra_op_num_threads = int(os.environ.get("ECHO_THREADS") or max(1, (os.cpu_count() or 2) // 2))
             sessions = {name: onnxruntime.InferenceSession(str(MODEL_DIR / f"{name}.onnx"), options, providers=["CPUExecutionProvider"]) for name in ("type", "genre")}
             _loaded = (labels, tokenizer, sessions)
         return _loaded

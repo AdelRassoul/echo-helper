@@ -10,6 +10,21 @@ import threading
 
 os.environ.setdefault("ECHO_DATA_DIR", "/tmp/Echo")
 
+
+def processors():
+    """What this container may really use. The machine under it has many more, and asking for them all is slower."""
+    try:
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()
+        if quota != "max":
+            return max(1, round(int(quota) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return min(4, len(os.sched_getaffinity(0)))
+
+
+os.environ.setdefault("ECHO_THREADS", str(processors()))
+print("Processors used:", os.environ["ECHO_THREADS"], "of", os.cpu_count())
+
 import gradio as gr
 import numpy as np
 
