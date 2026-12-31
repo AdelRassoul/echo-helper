@@ -48,3 +48,15 @@ answer = session.post(f"{api}/writing/labels", json={"user_id": user, "node_id":
 assert answer.ok, answer.text
 print("labels:", answer.json())
 assert {row["type"] for row in answer.json()["labels"]} == {"شعر"}, answer.json()
+
+# A PDF without spaces, read by the installed program, then classified by itself.
+from pathlib import Path
+sample = Path("samples/no_spaces.pdf").read_bytes()
+book = session.post(f"{api}/library", data={"user_id": user}, files={"file": ("كتاب.pdf", sample)}).json()["book_id"]
+for _ in range(60):
+    page = session.get(f"{api}/library/{book}/passages").json()
+    if page.get("passages"):
+        break
+    time.sleep(1)
+assert page["passages"][0]["text"].startswith("كان الحارس العجوز يفتح باب الدكان"), page
+print("a PDF without spaces is read as words")

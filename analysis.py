@@ -9,11 +9,12 @@ from typing import List
 
 import classifier
 import embedding
+import kinds
 import mywriting
 import vectors
 from arabic import WORD, fold, normalize, stem
 from database import get_db_connection
-from library import fail
+from library import GENRE_NAMES, fail
 
 router = APIRouter()
 
@@ -26,7 +27,6 @@ SAMPLE = 40             # passages read for a project, spread evenly over it
 MIN_PASSAGES = 3
 # The types it is reliable at. The others are mixed up too often to mark a writer's text with.
 SHOWN_TYPES = {"شعر", "نص ديني", "سيناريو ومسرح", "رواية"}
-GENRE_NAMES = {"poetry": "شعر"}
 
 
 def letters(text):
@@ -93,7 +93,8 @@ def paragraph_labels(body: LabelsBody):
         missing = list({d: t for _, t, d in found if d not in known}.items())
         now = missing[:NEW_LABELS_PER_CALL]
         if now:
-            for (d, _), row in zip(now, classifier.classify([t for _, t in now], "type")):
+            for (d, _), row in zip(now, kinds.of(conn, [t for _, t in now])):
+                row = row[:len(types)]
                 known[d] = (int(row.argmax()), min(1.0, float(row.max())))
         rows = [(i, d) for numbers, _, d in found if d in known for i in numbers]
         conn.execute("DELETE FROM paragraph_label WHERE node_id = ?", (body.node_id,))
@@ -113,15 +114,9 @@ class KindBody(BaseModel):
     index: int = Field(ge=0)
 
 
-def read_kind(texts):
-    """What the classifier says of these passages together: types add up to 1, each genre stands alone."""
-    labels = classifier._load()[0]
-    types = classifier.classify(texts, "type").mean(0)
-    genres = classifier.classify(texts, "genre").mean(0)
-    return {"types": [{"name": labels["type"][i], "score": round(float(types[i]), 3), "certainty": classifier.certainty(types[i])}
-                      for i in types.argsort()[::-1][:3] if types[i] >= 0.05],
-            "genres": [{"name": GENRE_NAMES.get(labels["genre"][i], labels["genre"][i]), "score": round(float(genres[i]), 3), "certainty": classifier.certainty(genres[i])}
-                       for i in genres.argsort()[::-1][:4] if genres[i] >= labels["genre_threshold"]]}
+def read_kind(conn, texts):
+    """What the classifier says of these passages together."""
+    return kinds.describe(sum(kinds.of(conn, texts)) / len(texts), GENRE_NAMES)
 
 
 @router.post("/writing/kind")
@@ -134,7 +129,11 @@ def passage_kind(body: KindBody):
     text = next((text for numbers, text in groups(body.paragraphs) if body.index in numbers), None)
     if text is None:
         return {"types": None, "genres": None, "missing": max(1, MIN_LETTERS - letters(body.paragraphs[body.index]))}
-    return {**read_kind([text]), "missing": 0}
+    conn = get_db_connection()
+    try:
+        return {**read_kind(conn, [text]), "missing": 0}
+    finally:
+        conn.close()
 
 
 # ---------- project analysis ----------
@@ -179,10 +178,13 @@ def close_books(conn, user_id, texts):
     if not known or not vectors.count():
         return {"books": [], "compared": 0}
     votes = Counter()
-    for v in known.values():
-        best = vectors.search(user_id, v.reshape(1, -1), 1)
+    mine = kinds.known(conn, known)
+    for d, v in known.items():
+        best = vectors.search(user_id, v.reshape(1, -1), 10)
         if best:
-            votes[best[0][0]] += 1
+            read = {r["lib_chunk_id"]: kinds.unpack(r["scores"]) for r in conn.execute(
+                f"SELECT lib_chunk_id, scores FROM library_chunk WHERE scores IS NOT NULL AND lib_chunk_id IN ({','.join('?' * len(best))})", [i for i, _ in best])}
+            votes[kinds.rerank({i: max(s, 0.0001) for i, s in best}, mine.get(d), read)[0][0]] += 1
     books = Counter()
     for chunk_id, n in votes.items():
         row = conn.execute("SELECT b.title FROM library_chunk c JOIN library_book b USING (lib_book_id) WHERE c.lib_chunk_id = ? AND b.user_id = ?", (chunk_id, user_id)).fetchone()
@@ -213,7 +215,7 @@ def project_analysis(project_id: int):
         if out["classifier"] and out["enough"]:
             sample = spread(passages, SAMPLE)
             out["read"] = len(sample)
-            out.update(read_kind(sample))
+            out.update(read_kind(conn, sample))
         return out
     finally:
         conn.close()

@@ -1,5 +1,6 @@
 """Library endpoints and the background worker that prepares books for search."""
 import hashlib
+import itertools
 import logging
 import os
 import queue
@@ -14,8 +15,10 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+import classifier
 import embedding
 import extract
+import kinds
 import mywriting
 import vectors
 from arabic import stems
@@ -25,6 +28,7 @@ logger = logging.getLogger("echo_helper")
 router = APIRouter()
 
 BOOKS_DIR = ECHO_DIR / "library"
+GENRE_NAMES = {"poetry": "شعر"}
 MAX_BOOK_BYTES = 200 * 1024 * 1024
 MEDIA_TYPES = {
     "pdf": "application/pdf", "txt": "text/plain; charset=utf-8", "md": "text/plain; charset=utf-8",
@@ -33,7 +37,8 @@ MEDIA_TYPES = {
 
 BOOK_SQL = """SELECT b.lib_book_id AS book_id, b.title, b.author, b.kind, b.size_bytes, b.n_words, b.status, b.error_code, b.added_at,
     (SELECT COUNT(*) FROM library_chunk c WHERE c.lib_book_id = b.lib_book_id) AS passage_count,
-    (SELECT COUNT(*) FROM library_chunk c WHERE c.lib_book_id = b.lib_book_id AND c.vector_ref IS NOT NULL) AS passages_done
+    (SELECT COUNT(*) FROM library_chunk c WHERE c.lib_book_id = b.lib_book_id AND c.vector_ref IS NOT NULL) AS passages_done,
+    (SELECT COUNT(*) FROM library_chunk c WHERE c.lib_book_id = b.lib_book_id AND c.scores IS NOT NULL) AS passages_classified
     FROM library_book b"""
 
 
@@ -61,19 +66,39 @@ def save_upload(upload, target, limit):
 
 # ---------- background worker: one book at a time ----------
 
-_queue = queue.Queue()
+BOOK, WRITING, KINDS = 0, 1, 2     # the order of work: search first, then what the classifier adds
+_queue = queue.PriorityQueue()
+_turn = itertools.count()          # first come, first served within one kind of work
 _worker = None
 _writers = set()   # users whose own writing is waiting to be prepared
+_reading = threading.Event()   # the classifier is already reading, or about to
 
 
 def enqueue(book_id):
-    _queue.put(book_id)
+    _queue.put((BOOK, next(_turn), book_id))
 
 
 def enqueue_writing(user_id):
     if embedding.is_ready() and user_id not in _writers:
         _writers.add(user_id)
-        _queue.put(("writing", user_id))
+        _queue.put((WRITING, next(_turn), user_id))
+
+
+def enqueue_kinds():
+    if classifier.is_ready() and not _reading.is_set():
+        _reading.set()
+        _queue.put((KINDS, next(_turn), None))
+
+
+def _prepare_kinds(_=None):
+    """A few passages at a time, so a new book never waits for the classifier."""
+    _reading.clear()
+    conn = get_db_connection()
+    try:
+        if kinds.prepare(conn):
+            enqueue_kinds()
+    finally:
+        conn.close()
 
 
 def _prepare_writing(user_id):
@@ -137,6 +162,7 @@ def _prepare(book_id):
                 conn.executemany("UPDATE library_chunk SET vector_ref = ? WHERE lib_chunk_id = ?", [(embedding.MODEL_ID, i) for i in ids])
                 conn.commit()
         _set_status(conn, book_id, "ready")
+        enqueue_kinds()
     except extract.ExtractError as e:
         conn.rollback()
         _set_status(conn, book_id, "failed", e.code)
@@ -154,7 +180,7 @@ def _run():
     while True:
         job = _queue.get()
         try:
-            _prepare_writing(job[1]) if isinstance(job, tuple) else _prepare(job)
+            {BOOK: _prepare, WRITING: _prepare_writing, KINDS: _prepare_kinds}[job[0]](job[2])
         except Exception:
             logger.exception("Library worker error on %s", job)
         finally:
@@ -180,6 +206,7 @@ def start():
         for row in conn.execute("SELECT lib_book_id FROM library_book WHERE status NOT IN ('ready','failed') ORDER BY lib_book_id").fetchall():
             enqueue(row["lib_book_id"])
         _enqueue_all_writing(conn)
+        enqueue_kinds()
     finally:
         conn.close()
 
@@ -213,8 +240,11 @@ def list_books(user_id: int):
     conn = get_db_connection()
     try:
         enqueue_writing(user_id)
+        enqueue_kinds()
         rows = conn.execute(BOOK_SQL + " WHERE b.user_id = ? ORDER BY b.added_at DESC, b.lib_book_id DESC", (user_id,)).fetchall()
-        return {"books": [dict(r) for r in rows]}
+        ready = classifier.is_ready()
+        return {"books": [{**dict(r), "kinds": kinds.of_book(conn, r["book_id"], r["passages_classified"], GENRE_NAMES) if ready and r["passages_classified"] else None} for r in rows],
+                "classifier": ready}
     finally:
         conn.close()
 
@@ -276,13 +306,30 @@ def match_terms(text, every):
     return (" AND " if every else " OR ").join(f'"{t}"' for t in terms)
 
 
-def combine(by_meaning, by_word):
-    """Ids, best first. The two searches score on different scales, so only the order in each counts."""
+def points(by_meaning, by_word):
+    """The two searches score on different scales, so only the order in each counts."""
     score = {}
     for ranking in (by_meaning, by_word):
         for rank, i in enumerate(ranking):
             score[i] = score.get(i, 0) + 1 / (RANK_SMOOTHING + rank)
+    return score
+
+
+def combine(by_meaning, by_word):
+    """Ids, best first."""
+    score = points(by_meaning, by_word)
     return sorted(score, key=score.get, reverse=True)
+
+
+def _kinds_of(conn, keys, found):
+    """What the classifier said of these results, for those it has read."""
+    ids = [k[1] for k in keys if k[0] == "book"]
+    out = {("book", r["lib_chunk_id"]): kinds.unpack(r["scores"]) for r in conn.execute(
+        f"SELECT lib_chunk_id, scores FROM library_chunk WHERE scores IS NOT NULL AND lib_chunk_id IN ({','.join('?' * len(ids))})", ids)}
+    own = {k: found[k].paragraph.digest for k in keys if k[0] != "book"}
+    known = kinds.known(conn, own.values())
+    out.update({k: known[d] for k, d in own.items() if d in known})
+    return out
 
 
 def _word_search(conn, body, limit, every):
@@ -324,11 +371,23 @@ def search(body: SearchBody):
         similarity = dict(meaning)
         words = [key for pair in zip_longest(*by_word) for key in pair if key]
 
+        # The kind of text has its share in the order, when there is enough text to tell.
+        score = points(similarity, words)
+        kind_of, mine = {}, None
+        if classifier.is_ready():
+            kind_of = _kinds_of(conn, score, found)
+            if kinds.letters(body.text) >= kinds.MIN_LETTERS:
+                mine = kinds.of(conn, [body.text])[0]
+            enqueue_kinds()
+        order, near = kinds.rerank(score, mine, kind_of)
+
         results = []
-        for key in combine(similarity, words):
+        for key in order:
             row = _book_result(conn, key[1], body.user_id) if key[0] == "book" else _writing_result(found[key])
             if row:
-                results.append({**row, "similarity": round(max(0.0, min(1.0, similarity[key])), 4) if key in similarity else None})
+                results.append({**row, "similarity": round(max(0.0, min(1.0, similarity[key])), 4) if key in similarity else None,
+                                "kind": kinds.describe(kind_of[key], GENRE_NAMES) if key in kind_of else None,
+                                "kind_match": round(near[key], 4) if key in near else None})
             if len(results) == body.limit:
                 break
         return {"results": results, "by_meaning": ready, "writing_pending": pending}

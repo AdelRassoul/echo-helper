@@ -460,6 +460,7 @@ def _apply_library(conn, z, m, body, written):
         else:
             library.enqueue(book_id)
         added.append(book_id)
+    library.enqueue_kinds()
     return {"kind": "library", "book_ids": added, "added": len(added), "skipped": skipped}
 
 

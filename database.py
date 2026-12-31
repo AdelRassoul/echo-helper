@@ -540,6 +540,24 @@ def run_migrations():
             conn.rollback()
             raise
 
+    # Migration 10: what the classifier says of every passage and paragraph, used by the search
+    if current_version < 10:
+        print("🔄 Running migration 10: Classified passages...")
+        cursor = conn.cursor()
+        try:
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("ALTER TABLE library_chunk ADD COLUMN scores BLOB")
+            cursor.execute("CREATE INDEX idx_library_chunk_unread ON library_chunk(lib_book_id) WHERE scores IS NULL")
+            cursor.execute("CREATE TABLE paragraph_scores (hash TEXT NOT NULL, model TEXT NOT NULL, scores BLOB NOT NULL, PRIMARY KEY (hash, model))")
+            cursor.execute("INSERT INTO schema_version (version) VALUES (10)")
+            conn.commit()
+            print("✅ Migration 10 completed successfully")
+        except Exception as e:
+            print(f"❌ Migration 10 failed: {e}")
+            conn.rollback()
+            raise
+
     print(f"✅ Database is at schema version: {get_current_schema_version(conn)}")
     conn.close()
 

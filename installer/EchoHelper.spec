@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_all
 
 datas, binaries, hiddenimports = [], [], []
-for package in ("chromadb", "chromadb_rust_bindings", "onnxruntime", "tokenizers", "docx", "uvicorn"):
+for package in ("chromadb", "chromadb_rust_bindings", "onnxruntime", "tokenizers", "docx", "uvicorn", "pdfminer"):
     d, b, h = collect_all(package)
     datas += d; binaries += b; hiddenimports += h
 

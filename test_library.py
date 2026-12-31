@@ -127,6 +127,13 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     epub = settled(upload("x.epub", epub_book()).json()["book_id"])
     assert (epub["title"], epub["author"], epub["status"]) == ("كتاب البحر", "كاتب", "ready")
     assert [p["chapter"] for p in http.get(f"/library/{epub['book_id']}/passages").json()["passages"]] == ["البداية", "النهاية"]
+    pdf = lambda name: settled(upload(f"{name}.pdf", (Path(__file__).parent / "samples" / f"{name}.pdf").read_bytes()).json()["book_id"])
+    read = lambda b: " ".join(p["text"] for p in http.get(f"/library/{b['book_id']}/passages").json()["passages"])
+    text = read(pdf("no_spaces"))
+    assert text.startswith("كان الحارس العجوز يفتح باب الدكان كل ليلة، ثم يجلس على العتبة ويعدّ المصابيح في الشارع الطويل. قالت له الطفلة: لماذا تعدّها") and not extract.mashed(text)
+    text = extract.read_pdf(Path(__file__).parent / "samples" / "no_spaces_mixed.pdf")[0][1]   # numbers, English and brackets
+    assert "في عام 1995 اشترى" in text and " 12 كتابًا من مكتبة " in text and "ودفع 3.5 دولارات. قال: «لا بأس» ثم مضى إلى الأبد (ربما)." in text, text
+    ok("A PDF that stores its letters without spaces is still read as words.")
     old = settled(upload("قديم.txt", (SEA * 3).encode("cp1256", "ignore")).json()["book_id"])
     assert "الموج" in http.get(f"/library/{old['book_id']}/passages").json()["passages"][0]["text"]
     ok("Word, EPUB and old Windows text files are read with their chapters.")

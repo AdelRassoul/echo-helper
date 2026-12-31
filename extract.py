@@ -1,4 +1,5 @@
 """Turns a book file into plain paragraphs, then into passages for search."""
+import logging
 import re
 import unicodedata
 import zipfile
@@ -6,6 +7,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree
+
+logger = logging.getLogger("echo_helper")
 
 TARGET_CHARS = 600   # same size the classifier was trained on
 MAX_CHARS = 900
@@ -92,6 +95,78 @@ def read_docx(path):
     return out
 
 
+def mashed(text):
+    """Words stuck together: Arabic words of twelve letters or more hold much of the text."""
+    words = re.findall(r"[\u0621-\u063a\u0641-\u064a]+", re.sub(r"[\u0640\u064b-\u0652\u0670]", "", text))
+    letters = sum(map(len, words))
+    return letters >= 40 and sum(len(w) for w in words if len(w) >= 12) > 0.15 * letters
+
+
+def _line_from_places(chars):
+    """One printed line in reading order, with a space wherever there is a gap. chars: [(x0, x1, height, text)]"""
+    size = sorted(c[2] for c in chars)[len(chars) // 2] or 1
+    rtl = sum(bool(re.search(r"[\u0590-\u08ff\ufb1d-\ufefc]", c[3])) for c in chars) * 2 >= sum(c[3].strip() != "" for c in chars)
+    # A mark (shadda, fatha) is drawn over its letter and comes right after it.
+    marks = [c for c in chars if c[3].strip() and all(unicodedata.combining(x) for x in c[3])]
+    letters = sorted((c for c in chars if c not in marks), key=lambda c: -c[1] if rtl else c[0])
+    after = {}
+    for m in marks:
+        near = min(range(len(letters)), key=lambda i: abs(letters[i][0] - m[0]), default=None)   # marks are placed from their letter's left edge
+        if near is not None:
+            after.setdefault(near, []).append(m[3])
+    parts, last = [], None
+    for i, (x0, x1, _, text) in enumerate(letters):
+        gap = 0 if last is None else (last - x1 if rtl else x0 - last)
+        if gap > 0.12 * size:
+            parts.append(" ")
+        parts.append(" " if not text.strip() else text + "".join(after.get(i, [])))
+        last = x0 if rtl else x1
+    if not rtl:
+        return "".join(parts)
+    # Numbers and Latin words run the other way inside an Arabic line.
+    out, run = [], []
+    ltr = lambda t: bool(re.fullmatch(r"[0-9\u0660-\u0669A-Za-z]+", t))
+    for i, t in enumerate(parts):
+        inside = run and t in ".,:/-% " and i + 1 < len(parts) and ltr(parts[i + 1]) and (t != " " or parts[i + 1].isalpha())
+        if ltr(t) or inside:
+            run.append(t)
+        else:
+            out += run[::-1] + [t]
+            run = []
+    line = "".join(out + run[::-1])
+    # Brackets are often stored as they look, which is the wrong way round in Arabic.
+    for a, b in ("«»", "()", "[]"):
+        if 0 <= line.find(b) < line.find(a):
+            line = line.translate({ord(a): b, ord(b): a})
+    return line
+
+
+def _pages_from_places(path):
+    """For PDFs that hold letters without spaces: the words are rebuilt from where each letter is printed."""
+    from pdfminer.high_level import extract_pages
+    from pdfminer.layout import LTChar, LTContainer
+
+    def chars_in(box):
+        for item in box:
+            if isinstance(item, LTChar):
+                yield item
+            elif isinstance(item, LTContainer):
+                yield from chars_in(item)
+
+    for page in extract_pages(str(path), laparams=None):
+        rows = []   # [middle, height, chars]: letters whose middles are near share a line
+        for c in sorted(chars_in(page), key=lambda c: -(c.y0 + c.y1)):
+            text = unicodedata.normalize("NFKC", c.get_text())
+            middle, height = (c.y0 + c.y1) / 2, c.y1 - c.y0
+            if text.startswith("(cid:"):
+                continue
+            if rows and abs(rows[-1][0] - middle) < 0.45 * max(rows[-1][1], height):
+                rows[-1][2].append((c.x0, c.x1, height, text))
+            else:
+                rows.append([middle, height, [(c.x0, c.x1, height, text)]])
+        yield [clean(_line_from_places(chars)) for _, _, chars in rows]
+
+
 def read_pdf(path):
     from pypdf import PdfReader
     try:
@@ -103,6 +178,13 @@ def read_pdf(path):
         raise
     except Exception:
         raise ExtractError("unsupported_file_type", "The PDF could not be read")
+    if mashed(" ".join(l for lines in pages for l in lines)):
+        try:
+            rebuilt = list(_pages_from_places(path))
+            if not mashed(" ".join(l for lines in rebuilt for l in lines)) and sum(map(len, rebuilt)):
+                pages = rebuilt
+        except Exception:
+            logger.exception("Rebuilding the words of a PDF failed")   # the first reading is still searchable
     pages = [[l for l in lines if l] for lines in pages]
 
     # Running headers and footers repeat on many pages; page numbers are bare digits.

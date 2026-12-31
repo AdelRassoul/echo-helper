@@ -6,6 +6,7 @@ onnxruntime==1.32.0
 tokenizers==0.23.1
 numpy==2.5.5
 pypdf==7.4.2
+pdfminer.six==20260107
 python-docx==1.2.0
 spylls==0.1.7
 

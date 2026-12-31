@@ -92,7 +92,7 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     labels(paragraphs)
     assert calls == []
     labels([*paragraphs, NOVEL + "أضاف سطرًا"])
-    assert calls == [("type", 1)]
+    assert calls == [("type", 1), ("genre", 1)]
     many = labels([f"{UNSURE} {i}" for i in range(20)]).json()
     assert many["pending"] == 12 and len(many["labels"]) == 8
     assert labels(paragraphs, other).status_code == 404
@@ -115,6 +115,34 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     nothing = http.get(f"/projects/{empty}/analysis").json()
     assert nothing["enough"] is False and nothing["types"] is None and nothing["topics"] == []
     print("✅ The project analysis counts honestly and says when there is too little text.")
+
+    # Every passage of the library and every long paragraph is read in the background, and has its share in the search.
+    import embedding
+    import kinds
+    import library
+    import time
+    embedding.is_ready = lambda: True
+    embedding.embed = lambda texts, query=False: np.tile(np.eye(1, embedding.DIM, dtype="f4"), (len(texts), 1))   # all mean the same
+    for name, body in (("رأي", OPINION * 8), ("بوليسية", NOVEL * 8)):
+        http.post("/library", data={"user_id": user}, files={"file": (f"{name}.txt", body.encode())})
+    for _ in range(100):
+        library._queue.join()
+        books = {b["title"]: b for b in http.get("/library", params={"user_id": user}).json()["books"]}
+        if all(b["passages_classified"] == b["passage_count"] > 0 for b in books.values()):
+            break
+        time.sleep(0.05)
+    assert books["بوليسية"]["kinds"]["types"][0]["name"] == "رواية" and books["بوليسية"]["kinds"]["genres"][0]["name"] == "جريمة" and books["رأي"]["kinds"]["types"][0]["name"] == "مقال"
+    find = lambda text: http.post("/library/search", json={"user_id": user, "text": text, "limit": 50}).json()["results"]
+    for text, first, last in ((NOVEL, "بوليسية", "رأي"), (OPINION, "رأي", "بوليسية")):
+        got = find(text)
+        assert got[0]["title"] == first and got[-1]["title"] == last and got[0]["kind_match"] > got[-1]["kind_match"] and got[0]["kind"]["types"]
+    assert all(r["kind_match"] is None for r in find("المحقق"))      # too short to tell its kind
+    conn = main.get_db_connection()
+    assert conn.execute("SELECT COUNT(*) FROM paragraph_scores").fetchone()[0] >= 4
+    conn.close()
+    order, near = kinds.rerank({"a": 2.0, "b": 1.0}, np.array([1] + [0] * 7 + [0, 0, 1.0]), {"a": np.array([0, 1] + [0] * 6 + [1.0, 0, 0]), "b": np.array([1] + [0] * 7 + [0, 0, 1.0])})
+    assert order == ["a", "b"] and near == {"a": 0.0, "b": 1.0}     # the meaning still decides most
+    print("✅ Books and projects are classified by themselves, and their kind has a fifth of the say in a search.")
 
     def keep(kind="alternative_phrasing", status=200, **item):
         r = http.post(f"/nodes/{node}/suggestions", json={"kind": kind, "about": "المحدد", "items": [{"body": "صيغة", **item}, {"body": "أخرى", **item}]})
