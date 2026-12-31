@@ -1,4 +1,5 @@
-"""Echo's helper as a Windows program: no window, an icon near the clock, and one copy at a time.
+"""Echo's helper as a program for Windows, Mac and Linux: no window, an icon near the clock
+(not on Linux, where most desktops have no place for one), and one copy at a time.
 
     EchoHelper.exe                 starts the helper (or finds it running) and opens Echo
     EchoHelper.exe --background    starts it quietly, as Windows does at sign-in
@@ -75,7 +76,8 @@ def self_test():
     os.environ["ECHO_DATA_DIR"] = tempfile.mkdtemp(prefix="echo-self-test-")
     import numpy as np
     import onnxruntime
-    import pystray  # noqa: F401
+    if sys.platform != "linux":
+        import pystray  # noqa: F401
     import tokenizers
     from docx import Document
     from lxml import etree
@@ -97,6 +99,14 @@ def self_test():
     print("self-test passed")
 
 
+def open_folder(path):
+    if sys.platform == "win32":
+        os.startfile(path)
+    else:
+        import subprocess
+        subprocess.Popen(["open", str(path)])
+
+
 def run():
     if "--self-test" in sys.argv:
         self_test()
@@ -109,6 +119,11 @@ def run():
         return
     log_to_file()
     server = make_server(log_level="info", use_colors=False, access_log=False)
+    if sys.platform == "linux":
+        if not quiet:
+            threading.Timer(2, webbrowser.open, [SITE]).start()
+        server.run(sockets=[port])
+        return
     worker = threading.Thread(target=server.run, kwargs={"sockets": [port]}, name="server")
     worker.start()
     if not quiet:
@@ -123,7 +138,7 @@ def run():
 
     pystray.Icon("Echo", picture(), "صدى", pystray.Menu(
         pystray.MenuItem("افتح صدى", lambda: webbrowser.open(SITE), default=True),
-        pystray.MenuItem("افتح مجلد عملي", lambda: os.startfile(ECHO_DIR)),
+        pystray.MenuItem("افتح مجلد عملي", lambda: open_folder(ECHO_DIR)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("أوقف المساعد", stop))).run()
     server.should_exit = True

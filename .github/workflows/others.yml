@@ -1,0 +1,85 @@
+# Builds Echo for Linux (Echo.deb) and Mac (Echo.pkg), installs each on a clean machine, checks that it
+# works, then adds it to the release that the Windows workflow publishes.
+name: Linux and Mac
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "tools/**", ".github/workflows/language.yml", ".github/workflows/windows.yml"]
+concurrency:
+  group: others
+  cancel-in-progress: true
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, file: Echo.deb}
+          - {os: macos-latest, file: Echo.pkg}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt pyinstaller Pillow
+      - if: runner.os == 'macOS'
+        run: pip install pystray==0.19.5
+      - name: The helper's own tests
+        run: |
+          python test_library.py
+          python test_classifier.py
+      - name: Build the program
+        run: |
+          python - <<'P'
+          import os, re, echo_app
+          p = echo_app.picture(512)
+          p.resize((256, 256)).save("installer/echo.png")
+          p.save("installer/echo.icns")
+          p.save("installer/echo.ico", sizes=[(48, 48), (256, 256)])
+          version = re.search(r'VERSION = "([\d.]+)"', open("update.py", encoding="utf-8").read())[1]
+          open(os.environ["GITHUB_ENV"], "a").write(f"ECHO_VERSION={version}\n")
+          P
+      - run: pyinstaller --noconfirm installer/EchoHelper.spec
+      - name: Nothing is missing inside it
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then dist/Echo.app/Contents/MacOS/EchoHelper --self-test; else dist/EchoHelper/EchoHelper --self-test; fi
+      - name: Install it like a user would, and use it (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash installer/linux/build.sh
+          sudo apt-get install -y ./dist/Echo.deb
+          grep -q "EchoHelper --background" /etc/xdg/autostart/echo-helper.desktop
+          python installer/check_running.py
+      - name: Install it like a user would, and use it (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          bash installer/mac/build.sh
+          sudo installer -pkg dist/Echo.pkg -target /
+          python installer/check_running.py
+      - name: Install again over the running one, then remove it; the work stays
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y --reinstall ./dist/Echo.deb; python installer/check_running.py
+            sudo apt-get remove -y echo-helper; sleep 3; ! pgrep -x EchoHelper
+          else
+            sudo installer -pkg dist/Echo.pkg -target /; python installer/check_running.py
+          fi
+          test -f ~/Echo/echo_local.db
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: dist/${{ matrix.file }}
+      - name: Add it to the release of this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 40); do gh release view "v$ECHO_VERSION" >/dev/null 2>&1 && break; sleep 30; done
+          if gh release view "v$ECHO_VERSION" --json assets --jq '.assets[].name' | grep -qx "${{ matrix.file }}"; then echo "already there"; exit 0; fi
+          gh release upload "v$ECHO_VERSION" "dist/${{ matrix.file }}"
