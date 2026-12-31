@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -20,6 +21,7 @@ router = APIRouter()
 logger = logging.getLogger("echo_helper")
 
 VERSION = "1.3.0"
+TRIES, PAUSE = 30, 5
 LATEST = "https://api.github.com/repos/AdelRassoul/echo-helper/releases/latest"
 OURS = "https://github.com/AdelRassoul/echo-helper/releases/download/"
 
@@ -62,7 +64,15 @@ def _run():
         version, url, size, digest = found
         _state.update(total=size)
         path = Path(tempfile.gettempdir()) / f"EchoSetup-{version}.exe"
-        embedding.fetch(url, path, size, digest, lambda have: _state.update(done=have))
+        for left in range(TRIES, -1, -1):
+            try:
+                embedding.fetch(url, path, size, digest, lambda have: _state.update(done=have))
+                break
+            except Exception as e:      # a slow connection drops; the next try goes on from the byte it reached
+                logger.warning("Update download stopped: %s", e)
+                if not left:
+                    raise
+                time.sleep(PAUSE)
         _state.update(state="installing", done=size)
         install(path)
     except Exception as e:

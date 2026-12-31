@@ -378,6 +378,7 @@ with TestClient(main.app, raise_server_exceptions=False) as http:
     import update
     release = {"tag_name": "v9.0.0", "assets": [{"name": "EchoSetup.exe", "size": 3, "digest": "sha256:" + hashlib.sha256(b"new").hexdigest(), "browser_download_url": update.OURS + "v9.0.0/EchoSetup.exe"}]}
     opened, ran, body = [], [], [b"new"]
+    update.TRIES, update.PAUSE = 1, 0
     def web(request, timeout=0):
         opened.append(request.full_url)
         r = io.BytesIO(js.dumps(release).encode() if request.full_url == update.LATEST else body[0])
