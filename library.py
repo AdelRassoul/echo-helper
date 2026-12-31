@@ -70,6 +70,7 @@ BOOK, WRITING, KINDS = 0, 1, 2     # the order of work: search first, then what 
 _queue = queue.PriorityQueue()
 _turn = itertools.count()          # first come, first served within one kind of work
 _worker = None
+ONE_BATCH = False   # in a phone's browser a book is prepared a little at a time, between requests
 _writers = set()   # users whose own writing is waiting to be prepared
 _reading = threading.Event()   # the classifier is already reading, or about to
 
@@ -161,6 +162,9 @@ def _prepare(book_id):
                 vectors.add(book["user_id"], book_id, ids, batch)
                 conn.executemany("UPDATE library_chunk SET vector_ref = ? WHERE lib_chunk_id = ?", [(embedding.MODEL_ID, i) for i in ids])
                 conn.commit()
+            if ONE_BATCH:
+                enqueue(book_id)
+                return
         _set_status(conn, book_id, "ready")
         enqueue_kinds()
     except extract.ExtractError as e:
@@ -176,15 +180,19 @@ def _prepare(book_id):
         conn.close()
 
 
+def work_once():
+    job = _queue.get()
+    try:
+        {BOOK: _prepare, WRITING: _prepare_writing, KINDS: _prepare_kinds}[job[0]](job[2])
+    except Exception:
+        logger.exception("Library worker error on %s", job)
+    finally:
+        _queue.task_done()
+
+
 def _run():
     while True:
-        job = _queue.get()
-        try:
-            {BOOK: _prepare, WRITING: _prepare_writing, KINDS: _prepare_kinds}[job[0]](job[2])
-        except Exception:
-            logger.exception("Library worker error on %s", job)
-        finally:
-            _queue.task_done()
+        work_once()
 
 
 def start():

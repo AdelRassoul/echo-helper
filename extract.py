@@ -71,10 +71,33 @@ def _check_zip(path):
         raise ExtractError("unsupported_file_type", "The file is damaged or not what its name says")
 
 
+def _docx_plain(path):
+    """The same reading without python-docx, whose lxml a phone's browser does not have."""
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    chapter, out = None, []
+    try:
+        with zipfile.ZipFile(path) as z:
+            body = ElementTree.fromstring(z.read("word/document.xml"))
+    except Exception:
+        raise ExtractError("unsupported_file_type", "The Word file could not be opened")
+    for p in body.iter(f"{w}p"):
+        text = clean("".join(t.text or "" if t.tag == f"{w}t" else " " for t in p.iter() if t.tag in (f"{w}t", f"{w}tab", f"{w}br")))
+        style = p.find(f"{w}pPr/{w}pStyle")
+        if not text:
+            continue
+        if (style is not None and style.get(f"{w}val", "").lower().startswith(("heading", "title"))) or is_heading(text):
+            chapter = text[:200]
+        out.append((chapter, text))
+    return out
+
+
 def read_docx(path):
-    from docx import Document
-    from docx.table import Table
     _check_zip(path)
+    try:
+        from docx import Document
+        from docx.table import Table
+    except ImportError:
+        return _docx_plain(path)
     try:
         doc = Document(str(path))
     except Exception:
